@@ -129,10 +129,11 @@ fun WorkspaceDrawerContent(
                     ) {
                         Text(
                             text = when (connectionStatus) {
-                                is ConnectionStatus.Demo -> "Demo"
+                                is ConnectionStatus.Disconnected -> "Offline"
                                 is ConnectionStatus.Connecting -> "Connecting…"
-                                is ConnectionStatus.Connected -> connectionStatus.host.name
-                                is ConnectionStatus.Error -> "Offline"
+                                is ConnectionStatus.Connected -> connectionStatus.host.displayName
+                                is ConnectionStatus.Reconnecting -> "Reconnecting…"
+                                is ConnectionStatus.Error -> "Disconnected"
                             },
                             color = palette.accent,
                             fontSize = 11.sp,

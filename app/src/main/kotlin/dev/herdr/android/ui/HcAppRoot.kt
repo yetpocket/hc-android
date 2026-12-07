@@ -70,6 +70,8 @@ import dev.herdr.android.state.AppSettings
 import dev.herdr.android.state.ConnectionStatus
 import dev.herdr.android.state.HcUiState
 import dev.herdr.android.state.HomeMode
+import dev.herdr.android.state.HostTestStatus
+import dev.herdr.android.state.SessionConnectionState
 import dev.herdr.android.state.ToolbarActionIds
 import dev.herdr.android.state.ViewportMode
 import dev.herdr.core.herdr.AgentStatus
@@ -237,14 +239,18 @@ fun HcAppRoot(controller: AppController) {
                     containerColor = palette.appBg,
                     topBar = {
                         when (ui.destination) {
-                            AppDestination.HOME, AppDestination.INBOX, AppDestination.SETTINGS -> Unit
+                            AppDestination.ONBOARDING,
+                            AppDestination.HOME,
+                            AppDestination.INBOX,
+                            AppDestination.CONNECT,
+                            AppDestination.SETTINGS -> Unit
                             AppDestination.WORKSPACE -> {
                                 if (!settings.zenModeEnabled) {
                                     TerminalSessionHeader(
                                         ui = ui,
                                         onMinimize = controller::minimizeToHome,
                                         onOpenSidebar = { scope.launch { drawerState.open() } },
-                                        onOpenJumpTo = { controller.setShowJumpToSheet(true) },
+                                        onOpenJumpTo = { controller.setShowSessionDetailsSheet(true) },
                                         onOpenDiff = { controller.navigate(AppDestination.DIFF) },
                                         onOpenPreview = { controller.navigate(AppDestination.WEB_PREVIEW) },
                                         onToggleViewportMode = {
@@ -258,10 +264,13 @@ fun HcAppRoot(controller: AppController) {
                                 SubScreenHeader(
                                     title = ui.destination.title,
                                     onBack = {
-                                        val backDest = if (ui.destination == AppDestination.DIFF || ui.destination == AppDestination.FILES || ui.destination == AppDestination.WEB_PREVIEW) {
-                                            AppDestination.WORKSPACE
-                                        } else {
-                                            AppDestination.HOME
+                                        val backDest = when (ui.destination) {
+                                            AppDestination.DIFF, AppDestination.FILES, AppDestination.WEB_PREVIEW -> {
+                                                if (ui.activeSessionKey != null) AppDestination.WORKSPACE else AppDestination.HOME
+                                            }
+                                            AppDestination.INBOX_DETAIL -> AppDestination.HOME
+                                            AppDestination.HOST_PAIR -> ui.backStackDestination
+                                            else -> AppDestination.HOME
                                         }
                                         controller.navigate(backDest)
                                     },
@@ -273,37 +282,56 @@ fun HcAppRoot(controller: AppController) {
                 ) { innerPadding ->
                     Box(modifier = Modifier.fillMaxSize().padding(innerPadding)) {
                         when (ui.destination) {
+                            AppDestination.ONBOARDING -> {
+                                OnboardingScreen(
+                                    settings = settings,
+                                    sshKeys = ui.sshKeys,
+                                    bonjourServers = ui.bonjourServers,
+                                    isScanningLan = ui.isScanningLan,
+                                    hostTestResults = ui.hostTestResults,
+                                    onUpdateSettings = controller::updateSettings,
+                                    onSaveHost = { controller.saveHost(it) },
+                                    onTestHost = { controller.testHost(it) },
+                                    onGenerateKey = controller::generateSshKey,
+                                    onToggleLanScan = controller::toggleBonjourLanScan,
+                                    onComplete = controller::completeOnboarding,
+                                    onToast = controller::toast,
+                                )
+                            }
                             AppDestination.HOME, AppDestination.INBOX -> {
                                 HomeHubScreen(
                                     ui = ui,
                                     settings = settings,
-                                    emulatorProvider = controller::emulatorFor,
                                     onSetHomePage = controller::setHomePage,
                                     onSetInboxTab = controller::setInboxTab,
-                                    onOpenSpace = controller::selectSpace,
-                                    onFocusTerminal = controller::focusTerminal,
+                                    onSearchQueryChange = controller::setHomeSearchQuery,
+                                    onSelectHostFilter = controller::setHomeHostFilter,
+                                    onToggleReorderMode = { controller.setHomeReorderMode(!ui.homeReorderMode) },
+                                    onReorderSession = controller::reorderSession,
+                                    onResumeSession = controller::resumeSession,
+                                    onReconnectSession = controller::reconnectSession,
+                                    onCloseSession = controller::closeSession,
+                                    onCloseAllSessions = controller::closeAllSessions,
                                     onConnectHost = controller::connectHost,
-                                    onApproveAgent = { controller.approveOrDenyAgent(it, true) },
-                                    onDenyAgent = { controller.approveOrDenyAgent(it, false) },
-                                    onReplyAgent = controller::replyToAgent,
+                                    onEditHost = { controller.openConnectForm(editingHost = it, returnTo = AppDestination.HOME) },
+                                    onDuplicateHost = controller::duplicateHost,
+                                    onDeleteHost = controller::deleteHost,
+                                    onTestHost = { controller.testHost(it) },
+                                    onOpenInboxDetail = controller::openInboxDetail,
+                                    onOpenInboxEntryTerminal = controller::openInboxEntryInTerminal,
+                                    onApproveAgent = { controller.approveOrDenyAgent(it.address, true, it.sessionKey) },
+                                    onDenyAgent = { controller.approveOrDenyAgent(it.address, false, it.sessionKey) },
+                                    onReplyAgent = { entry, msg -> controller.replyToAgent(entry.address, msg, entry.sessionKey) },
                                     onArchiveAgent = controller::archiveInboxAgent,
                                     onRestoreArchived = controller::restoreArchivedInbox,
-                                    onCloseAllIdle = {
-                                        ui.workspace.sortedAgents()
-                                            .filter { it.effectiveStatus() == AgentStatus.IDLE }
-                                            .forEach { controller.killTerminal(it.address) }
-                                    },
-                                    onToggleHomeMode = {
-                                        controller.updateSettings { s ->
-                                            val next = if (s.homeMode == HomeMode.TERMINAL_FOCUSED) HomeMode.AGENT_FOCUSED else HomeMode.TERMINAL_FOCUSED
-                                            s.copy(homeMode = next)
-                                        }
-                                    },
+                                    onOpenAddChooser = { controller.setShowConnectChooserSheet(true) },
+                                    onOpenPairHost = { controller.openHostPair(returnTo = AppDestination.HOME) },
+                                    onOpenManualConnect = { controller.openConnectForm(null, returnTo = AppDestination.HOME) },
+                                    onOpenLanScanner = controller::openLocalSshScanner,
+                                    onOpenHomeStyleSheet = { controller.setShowHomeStyleSheet(true) },
+                                    onOpenServersSheet = { controller.setShowHomeServersSheet(true) },
                                     onToggleSessionsAsList = {
                                         controller.updateSettings { it.copy(homeSessionsAsList = !it.homeSessionsAsList) }
-                                    },
-                                    onToggleCombineSessions = {
-                                        controller.updateSettings { it.copy(homeCombineSessions = !it.homeCombineSessions) }
                                     },
                                     onToggleKeepAwake = {
                                         controller.updateSettings { it.copy(keepScreenAwake = !it.keepScreenAwake) }
@@ -313,39 +341,111 @@ fun HcAppRoot(controller: AppController) {
                                     onOpenPalette = { controller.setShowCommandPalette(true) },
                                 )
                             }
-                            AppDestination.WORKSPACE -> {
-                                WorkspaceViewport(
-                                    ui = ui,
-                                    settings = settings,
-                                    theme = theme,
-                                    controller = controller,
-                                    ctrlState = ctrlState,
-                                    altState = altState,
-                                    keyboardToggleSignal = keyboardToggleSignal,
-                                    onToggleCtrl = { ctrlState = nextModifierState(ctrlState) },
-                                    onLockCtrl = { ctrlState = if (ctrlState == StickyModifierState.LOCKED) StickyModifierState.OFF else StickyModifierState.LOCKED },
-                                    onToggleAlt = { altState = nextModifierState(altState) },
-                                    onConsumeModifiers = {
-                                        if (ctrlState == StickyModifierState.ONE_SHOT) ctrlState = StickyModifierState.OFF
-                                        if (altState == StickyModifierState.ONE_SHOT) altState = StickyModifierState.OFF
-                                    },
-                                    onToggleKeyboard = { keyboardToggleSignal++ },
-                                    onPaste = doPaste,
-                                    onUploadFile = { filePicker.launch("*/*") },
-                                    onCaptureScreenshot = {
-                                        val addr = ui.workspace.focusedTerminalAddress()
-                                        if (addr != null) {
-                                            val snap = controller.emulatorFor(addr).snapshot()
-                                            TerminalScreenshotExporter.captureAndShare(context, snap, theme, settings.customFontPath)
-                                                .onFailure { controller.toast("Screenshot failed: ${it.message}") }
-                                        }
-                                    },
-                                    onCopyWord = { word ->
-                                        clipboard.setText(AnnotatedString(word))
-                                        controller.toast("Copied \"$word\"")
-                                    },
-                                    onOpenDrawer = { scope.launch { drawerState.open() } },
+                            AppDestination.INBOX_DETAIL -> {
+                                val entry = ui.inboxEntries.firstOrNull { it.id == ui.selectedInboxEntryId }
+                                InboxDetailScreen(
+                                    entry = entry,
+                                    onOpenTerminal = { controller.openInboxEntryInTerminal(it, chatMode = false) },
+                                    onOpenChat = { controller.openInboxEntryInTerminal(it, chatMode = true) },
+                                    onApprove = { controller.approveOrDenyAgent(it.address, true, it.sessionKey) },
+                                    onDeny = { controller.approveOrDenyAgent(it.address, false, it.sessionKey) },
+                                    onReply = { e, text -> controller.replyToAgent(e.address, text, e.sessionKey) },
+                                    onArchive = controller::archiveInboxAgent,
+                                    onBack = { controller.navigate(AppDestination.HOME) },
                                 )
+                            }
+                            AppDestination.CONNECT -> {
+                                val editTarget = ui.editingHost
+                                ConnectScreen(
+                                    initial = editTarget,
+                                    allHosts = ui.hosts,
+                                    sshKeys = ui.sshKeys,
+                                    knownHosts = ui.knownHosts,
+                                    bonjourServers = ui.bonjourServers,
+                                    isScanningLan = ui.isScanningLan,
+                                    testStatus = editTarget?.let { ui.hostTestResults[it.id] } ?: HostTestStatus.Idle,
+                                    onBack = { controller.navigate(ui.backStackDestination) },
+                                    onSave = { saved ->
+                                        controller.saveHost(saved)
+                                        controller.navigate(ui.backStackDestination)
+                                    },
+                                    onSaveAndConnect = { saved ->
+                                        controller.saveHost(saved, showToast = false)
+                                        controller.connectHost(saved)
+                                    },
+                                    onTestHost = { controller.testHost(it) },
+                                    onGenerateKey = controller::generateSshKey,
+                                    onOpenSshKeys = { controller.navigate(AppDestination.SSH_KEYS) },
+                                    onForgetHostKey = controller::removeKnownHost,
+                                    onToggleLanScan = controller::toggleBonjourLanScan,
+                                )
+                            }
+                            AppDestination.HOST_PAIR -> {
+                                HostPairScreen(
+                                    sshKeys = ui.sshKeys,
+                                    onGenerateKey = controller::generateSshKey,
+                                    onPairedAndConnect = { host ->
+                                        controller.saveHost(host, showToast = false)
+                                        controller.connectHost(host)
+                                    },
+                                    onOpenManualConnect = { controller.openConnectForm(null, returnTo = ui.backStackDestination) },
+                                    onToast = controller::toast,
+                                )
+                            }
+                            AppDestination.WORKSPACE -> {
+                                Box(modifier = Modifier.fillMaxSize()) {
+                                    WorkspaceViewport(
+                                        ui = ui,
+                                        settings = settings,
+                                        theme = theme,
+                                        controller = controller,
+                                        ctrlState = ctrlState,
+                                        altState = altState,
+                                        keyboardToggleSignal = keyboardToggleSignal,
+                                        onToggleCtrl = { ctrlState = nextModifierState(ctrlState) },
+                                        onLockCtrl = { ctrlState = if (ctrlState == StickyModifierState.LOCKED) StickyModifierState.OFF else StickyModifierState.LOCKED },
+                                        onToggleAlt = { altState = nextModifierState(altState) },
+                                        onConsumeModifiers = {
+                                            if (ctrlState == StickyModifierState.ONE_SHOT) ctrlState = StickyModifierState.OFF
+                                            if (altState == StickyModifierState.ONE_SHOT) altState = StickyModifierState.OFF
+                                        },
+                                        onToggleKeyboard = { keyboardToggleSignal++ },
+                                        onPaste = doPaste,
+                                        onUploadFile = { filePicker.launch("*/*") },
+                                        onCaptureScreenshot = {
+                                            val addr = ui.workspace.focusedTerminalAddress()
+                                            if (addr != null) {
+                                                val snap = controller.emulatorFor(addr).snapshot()
+                                                TerminalScreenshotExporter.captureAndShare(context, snap, theme, settings.customFontPath)
+                                                    .onFailure { controller.toast("Screenshot failed: ${it.message}") }
+                                            }
+                                        },
+                                        onCopyWord = { word ->
+                                            clipboard.setText(AnnotatedString(word))
+                                            controller.toast("Copied \"$word\"")
+                                        },
+                                        onOpenDrawer = { scope.launch { drawerState.open() } },
+                                    )
+
+                                    // Real Terminal Restore / Connecting / Reconnecting Overlay
+                                    if (ui.activeSessionState !is SessionConnectionState.Connected && ui.activeSessionState !is SessionConnectionState.Idle) {
+                                        TerminalRestoreOverlay(
+                                            hostName = ui.activeHost?.displayName
+                                                ?: ui.activeSessions.firstOrNull { it.sessionKey == ui.activeSessionKey }?.hostName
+                                                ?: "Host",
+                                            state = ui.activeSessionState,
+                                            onReconnectNow = { controller.reconnectSession() },
+                                            onEditHost = {
+                                                ui.activeHost?.let { controller.openConnectForm(it, returnTo = AppDestination.WORKSPACE) }
+                                                    ?: controller.navigate(AppDestination.HOSTS)
+                                            },
+                                            onCloseSession = {
+                                                val key = ui.activeSessionKey
+                                                if (key != null) controller.closeSession(key) else controller.minimizeToHome()
+                                            },
+                                        )
+                                    }
+                                }
                             }
                             AppDestination.DIFF -> DiffViewerScreen(
                                 gateway = ui.gateway,
@@ -371,29 +471,32 @@ fun HcAppRoot(controller: AppController) {
                             )
                             AppDestination.WEB_PREVIEW -> WebPreviewScreen(
                                 gateway = ui.gateway,
-                                isDemoMode = ui.connectionStatus is ConnectionStatus.Demo,
+                                isConnected = ui.connectionStatus is ConnectionStatus.Connected,
                                 onStartForward = { port -> controller.startPortForward(port) },
                                 onStopForward = controller::stopPortForward,
                                 onUrlChange = controller::setWebPreviewUrl,
                             )
                             AppDestination.HOSTS -> HostsScreen(
                                 hosts = ui.hosts,
-                                sshKeys = ui.sshKeys,
-                                bonjourServers = ui.bonjourServers,
-                                isScanningLan = ui.isScanningLan,
-                                onConnect = controller::connectHost,
-                                onSaveHost = controller::saveHost,
+                                activeSessions = ui.activeSessions,
+                                hostTestResults = ui.hostTestResults,
+                                onConnect = { controller.connectHost(it) },
+                                onAddHost = { controller.setShowConnectChooserSheet(true) },
+                                onEditHost = { controller.openConnectForm(it, returnTo = AppDestination.HOSTS) },
+                                onDuplicateHost = controller::duplicateHost,
                                 onDeleteHost = controller::deleteHost,
-                                onImportUri = controller::importHostFromUri,
-                                onToggleLanScan = controller::toggleBonjourLanScan,
+                                onTestHost = { controller.testHost(it) },
+                                onTestAllHosts = controller::testAllHosts,
+                                onOpenLanScan = controller::openLocalSshScanner,
                             )
                             AppDestination.SSH_KEYS -> SshKeysScreen(
                                 keys = ui.sshKeys,
+                                hosts = ui.hosts,
                                 knownHosts = ui.knownHosts,
                                 pivAwaitingTap = ui.pivAwaitingTap,
                                 lastPivCard = ui.lastPivCard,
                                 onTogglePivTap = controller::setPivAwaitingTap,
-                                onGenerateKey = controller::generateSshKey,
+                                onGenerateKey = { name, algo -> controller.generateSshKey(name, algo) },
                                 onImportKey = controller::importSshKey,
                                 onDeleteKey = controller::deleteSshKey,
                                 onRemoveKnownHost = controller::removeKnownHost,
@@ -404,11 +507,13 @@ fun HcAppRoot(controller: AppController) {
                                 whisperState = ui.whisper,
                                 hostsCount = ui.hosts.size,
                                 keysCount = ui.sshKeys.size,
+                                knownHostsCount = ui.knownHosts.size,
                                 onBackToHome = { controller.navigate(AppDestination.HOME) },
                                 onOpenPalette = { controller.setShowCommandPalette(true) },
                                 onOpenHosts = { controller.navigate(AppDestination.HOSTS) },
                                 onOpenKeys = { controller.navigate(AppDestination.SSH_KEYS) },
                                 onOpenDrawRune = { controller.setShowRuneDrawOverlay(true) },
+                                onOpenOnboarding = controller::openOnboardingGuide,
                                 onUpdateSettings = controller::updateSettings,
                                 onImportThemeJson = controller::importThemeFromJson,
                                 onPickCustomFont = { fontPicker.launch("*/*") },
@@ -417,6 +522,11 @@ fun HcAppRoot(controller: AppController) {
                                 onDeleteReplacement = controller::deleteDictationReplacement,
                                 onToast = controller::toast,
                             )
+                        }
+
+                        // Real interactive SSH Authentication / TOFU Host Key Verification Overlay
+                        ui.pendingAuthPrompt?.let { prompt ->
+                            SessionAuthenticationOverlay(request = prompt)
                         }
 
                         if (ui.showZenRing) {
@@ -457,7 +567,99 @@ fun HcAppRoot(controller: AppController) {
                 }
             }
 
-            // ---- Modal Sheets & Dialogs ------------------------------------
+            // ---- Bottom Sheets & Modals ------------------------------------
+            if (ui.showConnectChooserSheet) {
+                ConnectChooserSheet(
+                    onPickPair = { controller.openHostPair(returnTo = ui.destination) },
+                    onPickManualSsh = { controller.openConnectForm(null, returnTo = ui.destination) },
+                    onPickLanScan = controller::openLocalSshScanner,
+                    onDismiss = { controller.setShowConnectChooserSheet(false) },
+                )
+            }
+
+            if (ui.showHomeStyleSheet) {
+                HomeStyleSheet(
+                    settings = settings,
+                    onSelectMode = { mode ->
+                        controller.updateSettings { it.copy(homeMode = mode) }
+                        controller.setShowHomeStyleSheet(false)
+                    },
+                    onToggleList = { v -> controller.updateSettings { it.copy(homeSessionsAsList = v) } },
+                    onToggleKeepAwake = { v -> controller.updateSettings { it.copy(keepScreenAwake = v) } },
+                    onDismiss = { controller.setShowHomeStyleSheet(false) },
+                )
+            }
+
+            if (ui.showHomeServersSheet) {
+                HomeServerSheet(
+                    servers = ui.gateway.discoveredServers,
+                    loading = ui.gateway.serversLoading,
+                    hasConnectedHosts = ui.activeSessions.any { it.isConnected },
+                    onSelectServer = controller::openDevServerInPreview,
+                    onRefresh = controller::refreshAllDiscoveredServers,
+                    onDismiss = { controller.setShowHomeServersSheet(false) },
+                )
+            }
+
+            if (ui.showLocalSshSheet) {
+                LocalSshServersSheet(
+                    servers = ui.bonjourServers,
+                    isScanning = ui.isScanningLan,
+                    onSelect = { srv ->
+                        controller.closeLocalSshScanner()
+                        controller.openConnectForm(
+                            editingHost = dev.herdr.core.transport.HostProfile(
+                                name = srv.serviceName,
+                                host = srv.hostAddress,
+                                port = srv.port,
+                                username = "root",
+                            ),
+                            returnTo = ui.destination,
+                        )
+                    },
+                    onDismiss = controller::closeLocalSshScanner,
+                )
+            }
+
+            if (ui.showSessionDetailsSheet) {
+                val activeHost = ui.activeHost
+                val pin = activeHost?.let { h -> ui.knownHosts.firstOrNull { it.hostPort == "${h.host}:${h.port}" } }
+                SessionDetailsSheet(
+                    activeSessionKey = ui.activeSessionKey,
+                    sessions = ui.activeSessions,
+                    activeHost = activeHost,
+                    knownPin = pin,
+                    onSwitchSession = controller::resumeSession,
+                    onReconnect = {
+                        controller.setShowSessionDetailsSheet(false)
+                        controller.reconnectSession()
+                    },
+                    onOpenMetrics = {
+                        controller.setShowSessionDetailsSheet(false)
+                        controller.fetchHostMetrics()
+                    },
+                    onOpenMultiplexers = {
+                        controller.setShowSessionDetailsSheet(false)
+                        controller.discoverRemoteMultiplexers()
+                    },
+                    onEditHost = {
+                        controller.setShowSessionDetailsSheet(false)
+                        activeHost?.let { controller.openConnectForm(it, returnTo = AppDestination.WORKSPACE) }
+                    },
+                    onCloseSession = controller::closeSession,
+                    onDismiss = { controller.setShowSessionDetailsSheet(false) },
+                )
+            }
+
+            if (ui.showHostMetricsSheet) {
+                HostMetricsSheet(
+                    metrics = ui.activeHostMetrics,
+                    loading = ui.metricsLoading,
+                    onRefresh = { controller.fetchHostMetrics() },
+                    onDismiss = { controller.setShowHostMetricsSheet(false) },
+                )
+            }
+
             if (ui.showCommandPalette) {
                 val entries = remember(ui.workspace, ui.hosts, settings.shortcuts) {
                     buildPaletteEntries(ui, controller)
@@ -579,9 +781,10 @@ fun TerminalSessionHeader(
             else -> "${t.srttMs}ms"
         }
     } ?: when (val st = ui.connectionStatus) {
-        is ConnectionStatus.Demo -> "HERDR"
+        is ConnectionStatus.Disconnected -> "OFF"
         is ConnectionStatus.Connecting -> "SYNC"
         is ConnectionStatus.Connected -> st.host.transport.badge.uppercase()
+        is ConnectionStatus.Reconnecting -> "${st.countdownSec}s"
         is ConnectionStatus.Error -> "OFF"
     }
 

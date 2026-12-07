@@ -32,7 +32,7 @@ enum class CursorStyle(val label: String) {
 
 @Serializable
 enum class HomeMode(val label: String) {
-    TERMINAL_FOCUSED("Terminal"),
+    TERMINAL_FOCUSED("Terminals"),
     AGENT_FOCUSED("Agents"),
 }
 
@@ -101,6 +101,7 @@ object ToolbarActionIds {
 }
 
 data class AppSettings(
+    val hasCompletedOnboarding: Boolean = false,
     val themeId: String = TerminalThemes.HerdrDark.id,
     val followSystemTheme: Boolean = false,
     val customThemes: List<TerminalTheme> = emptyList(),
@@ -112,6 +113,8 @@ data class AppSettings(
     val homeMode: HomeMode = HomeMode.TERMINAL_FOCUSED,
     val homeSessionsAsList: Boolean = false,
     val homeCombineSessions: Boolean = false,
+    val showWebServersOnHome: Boolean = true,
+    val showInboxOnHome: Boolean = true,
     val arrowControlStyle: ArrowControlStyle = ArrowControlStyle.DPAD,
     val toolbarGlassEffect: Boolean = true,
     val toolbarItems: List<String> = ToolbarActionIds.defaultToolbar,
@@ -123,8 +126,10 @@ data class AppSettings(
     val volumeDownDrawsRune: Boolean = false,
     val observeOnlyByDefault: Boolean = false,
     val keepScreenAwake: Boolean = true,
+    val autoReconnectEnabled: Boolean = true,
     val showAccessoryToolbar: Boolean = true,
     val showAgentsOnlySidebar: Boolean = false,
+    val expandThinkingByDefault: Boolean = false,
     val biometricLockEnabled: Boolean = false,
     val appIconId: String = "classic",
     val languageCode: String = "system",
@@ -140,6 +145,7 @@ class AppSettingsRepository(private val context: Context) {
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
 
     private object Keys {
+        val HAS_COMPLETED_ONBOARDING = booleanPreferencesKey("has_completed_onboarding")
         val THEME_ID = stringPreferencesKey("theme_id")
         val FOLLOW_SYSTEM_THEME = booleanPreferencesKey("follow_system_theme")
         val CUSTOM_THEMES = stringPreferencesKey("custom_themes_json")
@@ -151,6 +157,8 @@ class AppSettingsRepository(private val context: Context) {
         val HOME_MODE = stringPreferencesKey("home_mode")
         val HOME_SESSIONS_LIST = booleanPreferencesKey("home_sessions_list")
         val HOME_COMBINE_SESSIONS = booleanPreferencesKey("home_combine_sessions")
+        val SHOW_WEB_SERVERS = booleanPreferencesKey("show_web_servers_on_home")
+        val SHOW_INBOX_HOME = booleanPreferencesKey("show_inbox_on_home")
         val ARROW_STYLE = stringPreferencesKey("arrow_control_style")
         val TOOLBAR_GLASS = booleanPreferencesKey("toolbar_glass")
         val TOOLBAR_ITEMS = stringPreferencesKey("toolbar_items_json")
@@ -162,8 +170,10 @@ class AppSettingsRepository(private val context: Context) {
         val VOL_DOWN_RUNE = booleanPreferencesKey("vol_down_rune")
         val OBSERVE_DEFAULT = booleanPreferencesKey("observe_default")
         val KEEP_AWAKE = booleanPreferencesKey("keep_awake")
+        val AUTO_RECONNECT = booleanPreferencesKey("auto_reconnect")
         val SHOW_TOOLBAR = booleanPreferencesKey("show_toolbar")
         val AGENTS_ONLY = booleanPreferencesKey("agents_only")
+        val EXPAND_THINKING = booleanPreferencesKey("expand_thinking")
         val BIOMETRIC_LOCK = booleanPreferencesKey("biometric_lock")
         val APP_ICON = stringPreferencesKey("app_icon_id")
         val LANGUAGE = stringPreferencesKey("language_code")
@@ -199,6 +209,7 @@ class AppSettingsRepository(private val context: Context) {
         } ?: ToolbarActionIds.defaultZenRing
 
         return AppSettings(
+            hasCompletedOnboarding = prefs[Keys.HAS_COMPLETED_ONBOARDING] ?: false,
             themeId = prefs[Keys.THEME_ID] ?: TerminalThemes.HerdrDark.id,
             followSystemTheme = prefs[Keys.FOLLOW_SYSTEM_THEME] ?: false,
             customThemes = customThemes,
@@ -214,6 +225,8 @@ class AppSettingsRepository(private val context: Context) {
             } ?: HomeMode.TERMINAL_FOCUSED,
             homeSessionsAsList = prefs[Keys.HOME_SESSIONS_LIST] ?: false,
             homeCombineSessions = prefs[Keys.HOME_COMBINE_SESSIONS] ?: false,
+            showWebServersOnHome = prefs[Keys.SHOW_WEB_SERVERS] ?: true,
+            showInboxOnHome = prefs[Keys.SHOW_INBOX_HOME] ?: true,
             arrowControlStyle = prefs[Keys.ARROW_STYLE]?.let {
                 runCatching { ArrowControlStyle.valueOf(it) }.getOrNull()
             } ?: ArrowControlStyle.DPAD,
@@ -229,8 +242,10 @@ class AppSettingsRepository(private val context: Context) {
             volumeDownDrawsRune = prefs[Keys.VOL_DOWN_RUNE] ?: false,
             observeOnlyByDefault = prefs[Keys.OBSERVE_DEFAULT] ?: false,
             keepScreenAwake = prefs[Keys.KEEP_AWAKE] ?: true,
+            autoReconnectEnabled = prefs[Keys.AUTO_RECONNECT] ?: true,
             showAccessoryToolbar = prefs[Keys.SHOW_TOOLBAR] ?: true,
             showAgentsOnlySidebar = prefs[Keys.AGENTS_ONLY] ?: false,
+            expandThinkingByDefault = prefs[Keys.EXPAND_THINKING] ?: false,
             biometricLockEnabled = prefs[Keys.BIOMETRIC_LOCK] ?: false,
             appIconId = prefs[Keys.APP_ICON] ?: "classic",
             languageCode = prefs[Keys.LANGUAGE] ?: "system",
@@ -248,6 +263,7 @@ class AppSettingsRepository(private val context: Context) {
     suspend fun update(transform: (AppSettings) -> AppSettings) {
         context.hcSettingsDataStore.edit { prefs ->
             val next = transform(decode(prefs))
+            prefs[Keys.HAS_COMPLETED_ONBOARDING] = next.hasCompletedOnboarding
             prefs[Keys.THEME_ID] = next.themeId
             prefs[Keys.FOLLOW_SYSTEM_THEME] = next.followSystemTheme
             prefs[Keys.CUSTOM_THEMES] = json.encodeToString(next.customThemes)
@@ -259,6 +275,8 @@ class AppSettingsRepository(private val context: Context) {
             prefs[Keys.HOME_MODE] = next.homeMode.name
             prefs[Keys.HOME_SESSIONS_LIST] = next.homeSessionsAsList
             prefs[Keys.HOME_COMBINE_SESSIONS] = next.homeCombineSessions
+            prefs[Keys.SHOW_WEB_SERVERS] = next.showWebServersOnHome
+            prefs[Keys.SHOW_INBOX_HOME] = next.showInboxOnHome
             prefs[Keys.ARROW_STYLE] = next.arrowControlStyle.name
             prefs[Keys.TOOLBAR_GLASS] = next.toolbarGlassEffect
             prefs[Keys.TOOLBAR_ITEMS] = json.encodeToString(next.toolbarItems)
@@ -270,8 +288,10 @@ class AppSettingsRepository(private val context: Context) {
             prefs[Keys.VOL_DOWN_RUNE] = next.volumeDownDrawsRune
             prefs[Keys.OBSERVE_DEFAULT] = next.observeOnlyByDefault
             prefs[Keys.KEEP_AWAKE] = next.keepScreenAwake
+            prefs[Keys.AUTO_RECONNECT] = next.autoReconnectEnabled
             prefs[Keys.SHOW_TOOLBAR] = next.showAccessoryToolbar
             prefs[Keys.AGENTS_ONLY] = next.showAgentsOnlySidebar
+            prefs[Keys.EXPAND_THINKING] = next.expandThinkingByDefault
             prefs[Keys.BIOMETRIC_LOCK] = next.biometricLockEnabled
             prefs[Keys.APP_ICON] = next.appIconId
             prefs[Keys.LANGUAGE] = next.languageCode

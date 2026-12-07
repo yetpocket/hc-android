@@ -186,8 +186,14 @@ class SshConnection(
      * strictly validating port range and 22-char base64 AES-128 key format.
      */
     suspend fun bootstrapMosh(): MoshBootstrapInfo? {
+        val moshBin = host.moshPath.trim().takeIf { it.isNotEmpty() }?.let { shellEscape(it) } ?: "mosh-server"
+        val portRangeFlag = host.moshPortRange.trim()
+            .takeIf { Regex("""^\d{1,5}(:\d{1,5})?$""").matches(it) }
+            ?.let { " -p $it" }
+            .orEmpty()
+        val ipFlag = if (host.moshUseRemoteIp) " -i 0.0.0.0" else ""
         val res = execCommand(
-            """PATH="${'$'}HOME/.local/bin:${'$'}HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:${'$'}PATH" mosh-server new -s -c 256 -l LANG=en_US.UTF-8 2>&1"""
+            """PATH="${'$'}HOME/.local/bin:${'$'}HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:${'$'}PATH" $moshBin new -s -c 256 -l LANG=en_US.UTF-8$portRangeFlag$ipFlag 2>&1"""
         )
         return parseMoshConnectLine(res.stdout, host.host)
     }
@@ -198,6 +204,76 @@ class SshConnection(
     suspend fun checkEternalTerminal(): Boolean {
         val res = execCommand("command -v etterminal >/dev/null 2>&1 && echo OK || echo NO")
         return res.stdout.trim() == "OK"
+    }
+
+    /**
+     * Single round-trip probe for remote hostname and available terminal multiplexers / transports.
+     */
+    suspend fun probeCapabilities(): HostCapabilities {
+        val pathPrefix = """PATH="${'$'}HOME/.local/bin:${'$'}HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:${'$'}PATH""""
+        val cmd = """$pathPrefix sh -c 'echo "HOST=$(uname -n)"; command -v hc >/dev/null 2>&1 && echo HC=1 || echo HC=0; command -v mosh-server >/dev/null 2>&1 && echo MOSH=1 || echo MOSH=0; command -v tmux >/dev/null 2>&1 && echo TMUX=1 || echo TMUX=0; command -v etterminal >/dev/null 2>&1 && echo ET=1 || echo ET=0'"""
+        val out = execCommand(cmd, timeoutMs = 8_000).stdout
+        val map = out.lineSequence()
+            .mapNotNull { line ->
+                val eq = line.indexOf('=')
+                if (eq > 0) line.substring(0, eq).trim() to line.substring(eq + 1).trim() else null
+            }
+            .toMap()
+        return HostCapabilities(
+            remoteHostname = map["HOST"].orEmpty(),
+            hasHerdr = map["HC"] == "1",
+            hasMosh = map["MOSH"] == "1",
+            hasTmux = map["TMUX"] == "1",
+            hasEt = map["ET"] == "1",
+        )
+    }
+
+    /**
+     * Discovers listening localhost / wildcard dev server TCP ports on the remote host.
+     */
+    suspend fun discoverListeningPorts(): List<RemoteDevServer> {
+        val cmd = """sh -c 'if command -v ss >/dev/null 2>&1; then ss -tlnp 2>/dev/null; elif command -v lsof >/dev/null 2>&1; then lsof -iTCP -sTCP:LISTEN -nP 2>/dev/null; fi'"""
+        val out = execCommand(cmd, timeoutMs = 8_000).stdout
+        return parseListeningPorts(out, host.id, host.displayName)
+    }
+
+    /**
+     * Collects real-time host CPU, memory, disk, and uptime metrics over SSH.
+     */
+    suspend fun fetchHostMetrics(): HostMetricsSnapshot {
+        val cmd = """sh -c '
+echo "HOST=$(uname -n)"
+echo "OS=$(uname -s) $(uname -r) $(uname -m)"
+echo "UP=$(uptime -p 2>/dev/null || uptime | sed "s/.*up //;s/,.*//")"
+echo "CORES=$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 1)"
+echo "LOAD=$(cat /proc/loadavg 2>/dev/null | cut -d" " -f1-3 || sysctl -n vm.loadavg 2>/dev/null | tr -d "{}")"
+echo "MEM=$(free -m 2>/dev/null | awk "/^Mem:/{print \$3\"/\"\$2}" || echo "0/0")"
+echo "DISK=$(df -h / 2>/dev/null | awk "NR==2{print \$5\" \"\$3\"/\"\$2}")"
+'"""
+        val out = execCommand(cmd, timeoutMs = 10_000).stdout
+        val map = out.lineSequence()
+            .mapNotNull { line ->
+                val eq = line.indexOf('=')
+                if (eq > 0) line.substring(0, eq).trim() to line.substring(eq + 1).trim() else null
+            }
+            .toMap()
+        val memParts = map["MEM"].orEmpty().split('/')
+        val memUsed = memParts.getOrNull(0)?.toLongOrNull() ?: 0L
+        val memTotal = memParts.getOrNull(1)?.toLongOrNull() ?: 0L
+        val diskRaw = map["DISK"].orEmpty()
+        val diskPct = Regex("""(\d+)%""").find(diskRaw)?.groupValues?.get(1)?.toIntOrNull() ?: 0
+        val diskSummary = diskRaw.substringAfter(' ', diskRaw).ifBlank { "—" }
+        return HostMetricsSnapshot(
+            hostname = map["HOST"].orEmpty().ifBlank { host.displayName },
+            osInfo = map["OS"].orEmpty().ifBlank { "Unix" },
+            uptime = map["UP"].orEmpty().ifBlank { "—" },
+            cpuCores = map["CORES"]?.toIntOrNull() ?: 1,
+            loadAvg = map["LOAD"].orEmpty().ifBlank { "—" },
+            memUsedMb = memUsed,
+            memTotalMb = memTotal,
+            diskUsedPercent = diskPct,
+            diskSummary = diskSummary,
+        )
     }
 
     // ---- SFTP Remote File Browser & Upload ---------------------------------
@@ -340,16 +416,93 @@ class SshConnection(
                 }
                 .toList()
         }
+
+        fun parseListeningPorts(stdout: String, hostId: String, hostName: String): List<RemoteDevServer> {
+            val found = linkedMapOf<Int, RemoteDevServer>()
+            val ssPortRegex = Regex("""(?:127\.0\.0\.1|0\.0\.0\.0|\*|\[::1?\]):(\d{2,5})\b""")
+            val procRegex = Regex("""users:\(\("([^"]+)"""")
+            for (raw in stdout.lineSequence()) {
+                val line = raw.trim()
+                if (line.isEmpty() || line.startsWith("State") || line.startsWith("COMMAND")) continue
+                val portMatch = ssPortRegex.find(line) ?: continue
+                val port = portMatch.groupValues[1].toIntOrNull() ?: continue
+                // Skip SSH daemon & privileged system ports unless common web dev port (80/443)
+                if (port == 22 || (port < 1024 && port != 80 && port != 443) || port > 65535) continue
+                val proc = procRegex.find(line)?.groupValues?.get(1)
+                    ?: line.split(Regex("\\s+")).firstOrNull()?.takeIf { !it.startsWith("LISTEN") }
+                    ?: "server"
+                found.putIfAbsent(
+                    port,
+                    RemoteDevServer(
+                        hostId = hostId,
+                        hostName = hostName,
+                        port = port,
+                        processName = proc,
+                    ),
+                )
+            }
+            return found.values.sortedBy { it.port }
+        }
     }
 }
 
 /**
  * Factory for establishing SSH2 connections with TOFU host-key verification, ProxyJump,
- * keyboard-interactive prompts, and encrypted key lookup.
+ * keyboard-interactive prompts, host preflight testing, and encrypted key lookup.
  */
 object SshConnector {
 
     data class HostKeyPromptResult(val accepted: Boolean, val pin: Boolean = true)
+
+    /**
+     * Probes TCP/SSH connectivity, authentication, latency (ms), and remote multiplexer tools.
+     */
+    suspend fun testHost(
+        host: HostProfile,
+        key: SshKeyRecord? = null,
+        passphrase: String? = null,
+        passwordOverride: String? = null,
+        jumpHost: HostProfile? = null,
+        jumpKey: SshKeyRecord? = null,
+        knownPins: Map<String, KnownHostPin> = emptyMap(),
+        onHostKeyVerify: (String, String, String, KnownHostPin?) -> HostKeyPromptResult =
+            { _, _, _, existing -> HostKeyPromptResult(accepted = existing == null, pin = existing == null) },
+        onHostKeyPinned: (KnownHostPin) -> Unit = {},
+    ): HostProbeResult = withContext(Dispatchers.IO) {
+        val startMs = System.currentTimeMillis()
+        try {
+            val conn = connect(
+                host = host,
+                key = key,
+                passphrase = passphrase,
+                passwordOverride = passwordOverride,
+                jumpHost = jumpHost,
+                jumpKey = jumpKey,
+                knownPins = knownPins,
+                onHostKeyVerify = onHostKeyVerify,
+                onHostKeyPinned = onHostKeyPinned,
+            )
+            val rtt = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
+            val caps = runCatching { conn.probeCapabilities() }.getOrDefault(HostCapabilities())
+            conn.close()
+            HostProbeResult(
+                reachable = true,
+                authenticated = true,
+                rttMs = rtt,
+                capabilities = caps,
+            )
+        } catch (t: Throwable) {
+            val rtt = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
+            val msg = t.message ?: t.javaClass.simpleName
+            val isAuthErr = msg.contains("Auth", ignoreCase = true) || msg.contains("USERAUTH", ignoreCase = true)
+            HostProbeResult(
+                reachable = isAuthErr,
+                authenticated = false,
+                rttMs = rtt,
+                error = msg,
+            )
+        }
+    }
 
     /**
      * Fail-closed TOFU host key verifier:
@@ -361,6 +514,7 @@ object SshConnector {
         host: HostProfile,
         key: SshKeyRecord? = null,
         passphrase: String? = null,
+        passwordOverride: String? = null,
         jumpHost: HostProfile? = null,
         jumpKey: SshKeyRecord? = null,
         knownPins: Map<String, KnownHostPin> = emptyMap(),
@@ -375,7 +529,7 @@ object SshConnector {
         var targetPort = host.port
 
         if (jumpHost != null) {
-            jumpSession = createSession(jsch, jumpHost, "${jumpHost.host}:${jumpHost.port}", jumpKey, null, knownPins, onHostKeyVerify, onHostKeyPinned, onKeyboardInteractive)
+            jumpSession = createSession(jsch, jumpHost, "${jumpHost.host}:${jumpHost.port}", jumpKey, null, null, knownPins, onHostKeyVerify, onHostKeyPinned, onKeyboardInteractive)
             jumpSession.connect(15_000)
             val localTunnelPort = jumpSession.setPortForwardingL("127.0.0.1", 0, host.host, host.port)
             targetHost = "127.0.0.1"
@@ -389,6 +543,7 @@ object SshConnector {
             logicalHostPort = "${host.host}:${host.port}",
             key = key,
             passphrase = passphrase,
+            passwordOverride = passwordOverride,
             knownPins = knownPins,
             onHostKeyVerify = onHostKeyVerify,
             onHostKeyPinned = onHostKeyPinned,
@@ -410,6 +565,7 @@ object SshConnector {
         logicalHostPort: String,
         key: SshKeyRecord?,
         passphrase: String?,
+        passwordOverride: String?,
         knownPins: Map<String, KnownHostPin>,
         onHostKeyVerify: (String, String, String, KnownHostPin?) -> HostKeyPromptResult,
         onHostKeyPinned: (KnownHostPin) -> Unit,
@@ -432,9 +588,10 @@ object SshConnector {
                 passphrase?.toByteArray(Charsets.UTF_8),
             )
         }
+        val effectivePassword = passwordOverride ?: host.password
         val session = jsch.getSession(host.username, host.host, host.port)
-        if (host.authMethod == AuthMethod.PASSWORD && host.password.isNotEmpty()) {
-            session.setPassword(host.password)
+        if (effectivePassword.isNotEmpty() && (host.authMethod == AuthMethod.PASSWORD || passwordOverride != null)) {
+            session.setPassword(effectivePassword)
         }
         val config = Properties().apply {
             put("StrictHostKeyChecking", "yes")
@@ -449,8 +606,8 @@ object SshConnector {
         session.serverAliveCountMax = 3
         session.userInfo = object : UserInfo, UIKeyboardInteractive {
             override fun getPassphrase(): String? = passphrase
-            override fun getPassword(): String? = host.password.ifEmpty { null }
-            override fun promptPassword(message: String?): Boolean = host.password.isNotEmpty()
+            override fun getPassword(): String? = effectivePassword.ifEmpty { null }
+            override fun promptPassword(message: String?): Boolean = effectivePassword.isNotEmpty()
             override fun promptPassphrase(message: String?): Boolean = !passphrase.isNullOrEmpty()
             override fun promptYesNo(message: String?): Boolean = false
             override fun showMessage(message: String?) {}
@@ -463,7 +620,7 @@ object SshConnector {
             ): Array<String>? {
                 val p = prompt ?: return emptyArray()
                 return Array(p.size) { idx ->
-                    onKeyboardInteractive?.invoke(p[idx]) ?: host.password
+                    onKeyboardInteractive?.invoke(p[idx]) ?: effectivePassword
                 }
             }
         }

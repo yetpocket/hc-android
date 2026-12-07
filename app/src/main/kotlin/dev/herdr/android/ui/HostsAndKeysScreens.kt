@@ -1,10 +1,8 @@
 package dev.herdr.android.ui
 
-import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -18,12 +16,15 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.OutlinedButton
@@ -39,17 +40,15 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.journeyapps.barcodescanner.ScanContract
-import com.journeyapps.barcodescanner.ScanOptions
-import dev.herdr.core.transport.AuthMethod
-import dev.herdr.core.transport.DiscoveredSshServer
+import dev.herdr.android.state.ActiveSessionSummary
+import dev.herdr.android.state.HostTestStatus
 import dev.herdr.core.transport.HostProfile
 import dev.herdr.core.transport.KnownHostPin
 import dev.herdr.core.transport.PivSmartCardManager
@@ -57,29 +56,35 @@ import dev.herdr.core.transport.SshKeyRecord
 import dev.herdr.core.transport.TransportMode
 
 /**
- * Multi-transport Hosts Manager (Herdr Core / Mosh / SSH / tmux / Eternal Terminal / Demo)
- * with Bonjour `_ssh._tcp.` LAN scanner, Camera QR scan, and URI quick-import.
+ * Real Hosts Manager mirroring `HostsScreen`:
+ * - Clean empty state with `+ Add Host`
+ * - Top action strip: Add Connection, Test All, Scan LAN
+ * - Grouped into `Paired & Herdr Hosts` and `SSH-Only Hosts`
+ * - Per-host live RTT test status, active session indicator, and Edit / Duplicate / Test / Delete menu
  */
 @Composable
 fun HostsScreen(
     hosts: List<HostProfile>,
-    sshKeys: List<SshKeyRecord>,
-    bonjourServers: List<DiscoveredSshServer>,
-    isScanningLan: Boolean,
+    activeSessions: List<ActiveSessionSummary>,
+    hostTestResults: Map<String, HostTestStatus>,
     onConnect: (HostProfile) -> Unit,
-    onSaveHost: (HostProfile) -> Unit,
+    onAddHost: () -> Unit,
+    onEditHost: (HostProfile) -> Unit,
+    onDuplicateHost: (HostProfile) -> Unit,
     onDeleteHost: (String) -> Unit,
-    onImportUri: (String) -> Boolean,
-    onToggleLanScan: () -> Unit,
+    onTestHost: (HostProfile) -> Unit,
+    onTestAllHosts: () -> Unit,
+    onOpenLanScan: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val palette = LocalHcPalette.current
-    var editingHost by remember { mutableStateOf<HostProfile?>(null) }
-    var showImportDialog by remember { mutableStateOf(false) }
+    var hostPendingDelete by remember { mutableStateOf<HostProfile?>(null) }
 
-    val qrScanner = rememberLauncherForActivityResult(ScanContract()) { result ->
-        val contents = result.contents ?: return@rememberLauncherForActivityResult
-        onImportUri(contents)
+    val pairedHosts = remember(hosts) {
+        hosts.filter { it.isPaired || it.transport == TransportMode.HERDR_CORE || it.transport == TransportMode.AUTO }
+    }
+    val sshOnlyHosts = remember(hosts) {
+        hosts.filterNot { it.isPaired || it.transport == TransportMode.HERDR_CORE || it.transport == TransportMode.AUTO }
     }
 
     LazyColumn(
@@ -87,240 +92,247 @@ fun HostsScreen(
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
-        // Quick discovery & add actions strip
+        // Quick action strip
         item {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 HostActionButton(
                     icon = HcIcons.Plus,
-                    label = "Add",
+                    label = "Add Host",
                     tint = palette.accent,
                     emphasized = true,
                     modifier = Modifier.weight(1f),
-                ) { editingHost = HostProfile(name = "", host = "", username = "root") }
-
+                    onClick = onAddHost,
+                )
                 HostActionButton(
-                    icon = HcIcons.QrCode,
-                    label = "Scan QR",
+                    icon = HcIcons.Activity,
+                    label = "Test All",
                     tint = palette.sidebarGreen,
                     modifier = Modifier.weight(1f),
-                ) {
-                    qrScanner.launch(
-                        ScanOptions().apply {
-                            setDesiredBarcodeFormats(ScanOptions.QR_CODE)
-                            setPrompt("Scan Herdr / SSH Host QR Code")
-                            setBeepEnabled(false)
-                            setOrientationLocked(false)
-                        }
-                    )
-                }
-
+                    onClick = onTestAllHosts,
+                )
                 HostActionButton(
                     icon = HcIcons.Wifi,
-                    label = if (isScanningLan) "Stop" else "LAN",
+                    label = "Scan LAN",
                     tint = palette.previewBlue,
-                    emphasized = isScanningLan,
                     modifier = Modifier.weight(1f),
-                    onClick = onToggleLanScan,
+                    onClick = onOpenLanScan,
                 )
-
-                HostActionButton(
-                    icon = HcIcons.Clipboard,
-                    label = "URI",
-                    tint = palette.mutedFg,
-                    modifier = Modifier.weight(1f),
-                ) { showImportDialog = true }
             }
         }
 
-        if (isScanningLan || bonjourServers.isNotEmpty()) {
+        if (hosts.isEmpty()) {
             item {
-                InsetCard(
-                    borderColor = palette.previewBlue.copy(alpha = 0.45f),
-                    containerColor = palette.previewBlue.copy(alpha = 0.08f),
-                ) {
-                    Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Icon(HcIcons.Wifi, null, tint = palette.previewBlue, modifier = Modifier.size(16.dp))
-                            Text(
-                                text = "Bonjour LAN Discovery (${bonjourServers.size})",
-                                fontSize = 13.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = palette.previewBlue,
-                            )
-                        }
-                        if (bonjourServers.isEmpty()) {
-                            Text("Scanning local network for _ssh._tcp. servers…", fontSize = 11.5.sp, color = palette.mutedFg)
-                        }
-                        bonjourServers.forEach { srv ->
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Text(
-                                    text = "${srv.serviceName} (${srv.hostAddress}:${srv.port})",
-                                    fontSize = 12.sp,
-                                    fontFamily = JetBrainsMonoFamily,
-                                    color = palette.fg,
-                                )
-                                TextButton(onClick = {
-                                    editingHost = HostProfile(
-                                        name = srv.serviceName,
-                                        host = srv.hostAddress,
-                                        port = srv.port,
-                                        username = "root",
-                                        transport = TransportMode.HERDR_CORE,
-                                    )
-                                }) { Text("Use") }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        item { SectionLabel("Saved Connections (${hosts.size})") }
-
-        item {
-            InsetCard {
-                hosts.forEachIndexed { idx, host ->
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clickable { onConnect(host) }
-                            .padding(horizontal = 14.dp, vertical = 12.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
+                InsetCard {
+                    Column(
+                        modifier = Modifier.fillMaxWidth().padding(24.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                            modifier = Modifier.weight(1f),
+                        Box(
+                            modifier = Modifier.size(48.dp).clip(RoundedCornerShape(14.dp)).background(palette.accent.copy(alpha = 0.14f)),
+                            contentAlignment = Alignment.Center,
                         ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(34.dp)
-                                    .clip(RoundedCornerShape(9.dp))
-                                    .background(palette.accent.copy(alpha = 0.14f)),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                Icon(HcIcons.Server, null, tint = palette.accent, modifier = Modifier.size(17.dp))
-                            }
-                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(7.dp),
-                                ) {
-                                    Text(
-                                        text = host.name.ifBlank { host.host },
-                                        fontWeight = FontWeight.SemiBold,
-                                        fontSize = 14.sp,
-                                        color = palette.fg,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                    CompactBadge(label = host.transport.badge.uppercase(), tint = palette.accent)
-                                }
-                                Text(
-                                    text = host.targetLabel,
-                                    fontSize = 11.sp,
-                                    fontFamily = JetBrainsMonoFamily,
-                                    color = palette.mutedFg,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
+                            Icon(HcIcons.Server, null, tint = palette.accent, modifier = Modifier.size(24.dp))
+                        }
+                        Text("No hosts yet", fontSize = 17.sp, fontWeight = FontWeight.Bold, color = palette.fg)
+                        Text(
+                            "Pair a computer running Herdr with a QR code, or add any SSH / Mosh / tmux host manually.",
+                            fontSize = 13.sp,
+                            lineHeight = 18.5.sp,
+                            color = palette.mutedFg,
+                        )
+                        Button(onClick = onAddHost, shape = RoundedCornerShape(12.dp)) {
+                            Icon(HcIcons.Plus, null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Add Host", fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+                }
+            }
+        } else {
+            if (pairedHosts.isNotEmpty()) {
+                item { SectionLabel("Paired & Herdr Hosts (${pairedHosts.size})") }
+                item {
+                    InsetCard {
+                        pairedHosts.forEachIndexed { idx, host ->
+                            HostManagerRow(
+                                host = host,
+                                liveSessions = activeSessions.count { it.hostId == host.id },
+                                testStatus = hostTestResults[host.id] ?: HostTestStatus.Idle,
+                                onConnect = { onConnect(host) },
+                                onTest = { onTestHost(host) },
+                                onEdit = { onEditHost(host) },
+                                onDuplicate = { onDuplicateHost(host) },
+                                onDelete = { hostPendingDelete = host },
+                            )
+                            if (idx < pairedHosts.lastIndex) {
+                                HorizontalDivider(color = palette.border, modifier = Modifier.padding(start = 56.dp))
                             }
                         }
+                    }
+                }
+                item {
+                    Text(
+                        "Supports Herdr Core spaces, live coding agent status, git diff, SFTP, and automatic transport selection.",
+                        fontSize = 11.5.sp,
+                        color = palette.mutedFg,
+                        modifier = Modifier.padding(horizontal = 4.dp),
+                    )
+                }
+            }
 
-                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-                            if (host.transport != TransportMode.DEMO_LOCAL) {
-                                Surface(
-                                    onClick = { editingHost = host },
-                                    shape = RoundedCornerShape(8.dp),
-                                    color = palette.appBg,
-                                    border = BorderStroke(0.75.dp, palette.border),
-                                ) {
-                                    Text("Edit", fontSize = 11.sp, color = palette.fg, modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp))
-                                }
-                                Surface(
-                                    onClick = { onDeleteHost(host.id) },
-                                    shape = RoundedCornerShape(8.dp),
-                                    color = StatusColors.Blocked.copy(alpha = 0.12f),
-                                ) {
-                                    Icon(
-                                        HcIcons.Close, "Delete",
-                                        tint = StatusColors.Blocked,
-                                        modifier = Modifier.padding(6.dp).size(13.dp),
-                                    )
-                                }
-                            }
-                            Surface(
-                                onClick = { onConnect(host) },
-                                shape = RoundedCornerShape(8.dp),
-                                color = palette.accent,
-                            ) {
-                                Text(
-                                    text = "Open",
-                                    fontSize = 11.5.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = palette.onAccent,
-                                    modifier = Modifier.padding(horizontal = 11.dp, vertical = 5.dp),
-                                )
+            if (sshOnlyHosts.isNotEmpty()) {
+                item { SectionLabel("SSH / Mosh / tmux Hosts (${sshOnlyHosts.size})") }
+                item {
+                    InsetCard {
+                        sshOnlyHosts.forEachIndexed { idx, host ->
+                            HostManagerRow(
+                                host = host,
+                                liveSessions = activeSessions.count { it.hostId == host.id },
+                                testStatus = hostTestResults[host.id] ?: HostTestStatus.Idle,
+                                onConnect = { onConnect(host) },
+                                onTest = { onTestHost(host) },
+                                onEdit = { onEditHost(host) },
+                                onDuplicate = { onDuplicateHost(host) },
+                                onDelete = { hostPendingDelete = host },
+                            )
+                            if (idx < sshOnlyHosts.lastIndex) {
+                                HorizontalDivider(color = palette.border, modifier = Modifier.padding(start = 56.dp))
                             }
                         }
                     }
-                    if (idx < hosts.lastIndex) {
-                        HorizontalDivider(color = palette.border, modifier = Modifier.padding(start = 58.dp))
-                    }
+                }
+                item {
+                    Text(
+                        "Direct terminal sessions with roaming Mosh UDP, tmux attach, SFTP file browser, and local port forwarding.",
+                        fontSize = 11.5.sp,
+                        color = palette.mutedFg,
+                        modifier = Modifier.padding(horizontal = 4.dp),
+                    )
                 }
             }
         }
     }
 
-    editingHost?.let { initial ->
-        HostEditorDialog(
-            initial = initial,
-            allHosts = hosts.filter { it.transport != TransportMode.DEMO_LOCAL && it.id != initial.id },
-            sshKeys = sshKeys,
-            onDismiss = { editingHost = null },
-            onSave = { onSaveHost(it); editingHost = null },
+    hostPendingDelete?.let { victim ->
+        AlertDialog(
+            onDismissRequest = { hostPendingDelete = null },
+            containerColor = palette.surface,
+            title = { Text("Delete ${victim.displayName}?", color = palette.fg) },
+            text = { Text("Removes ${victim.targetLabel} and closes any open sessions for this host.", fontSize = 13.sp, color = palette.mutedFg) },
+            confirmButton = {
+                Button(
+                    onClick = { hostPendingDelete = null; onDeleteHost(victim.id) },
+                    colors = ButtonDefaults.buttonColors(containerColor = StatusColors.Blocked, contentColor = Color.White),
+                ) { Text("Delete") }
+            },
+            dismissButton = { TextButton(onClick = { hostPendingDelete = null }) { Text("Cancel") } },
         )
     }
+}
 
-    if (showImportDialog) {
-        var raw by remember { mutableStateOf("") }
-        var error by remember { mutableStateOf<String?>(null) }
-        AlertDialog(
-            onDismissRequest = { showImportDialog = false },
-            containerColor = palette.surface,
-            title = { Text("Import Host from URI / QR", color = palette.fg) },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+@Composable
+private fun HostManagerRow(
+    host: HostProfile,
+    liveSessions: Int,
+    testStatus: HostTestStatus,
+    onConnect: () -> Unit,
+    onTest: () -> Unit,
+    onEdit: () -> Unit,
+    onDuplicate: () -> Unit,
+    onDelete: () -> Unit,
+) {
+    val palette = LocalHcPalette.current
+    var menuOpen by remember { mutableStateOf(false) }
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onConnect)
+            .padding(horizontal = 14.dp, vertical = 12.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Row(
+            modifier = Modifier.weight(1f),
+            horizontalArrangement = Arrangement.spacedBy(11.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Box(
+                modifier = Modifier.size(36.dp).clip(RoundedCornerShape(10.dp)).background(palette.accent.copy(alpha = 0.14f)),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(HcIcons.forHostIcon(host.icon), null, tint = palette.accent, modifier = Modifier.size(18.dp))
+            }
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
                     Text(
-                        text = "Paste hc://pair?..., herdr://..., ssh://user@host:port, user@host, or JSON:",
-                        fontSize = 12.sp,
-                        color = palette.mutedFg,
+                        text = host.displayName,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = palette.fg,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
-                    OutlinedTextField(
-                        value = raw,
-                        onValueChange = { raw = it; error = null },
-                        placeholder = { Text("hc://pair?host=10.0.0.7&user=dev&name=box") },
-                        minLines = 2,
-                    )
-                    error?.let { Text(it, color = StatusColors.Blocked, fontSize = 11.sp) }
+                    CompactBadge(host.transport.badge.uppercase(), palette.accent)
+                    if (liveSessions > 0) CompactBadge("LIVE", StatusColors.Done)
                 }
-            },
-            confirmButton = {
-                TextButton(onClick = {
-                    if (onImportUri(raw)) showImportDialog = false
-                    else error = "Could not parse host URI or JSON"
-                }) { Text("Import") }
-            },
-            dismissButton = { TextButton(onClick = { showImportDialog = false }) { Text("Cancel") } },
-        )
+                Text(
+                    text = host.targetLabel,
+                    fontSize = 11.5.sp,
+                    fontFamily = JetBrainsMonoFamily,
+                    color = palette.mutedFg,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                when (testStatus) {
+                    HostTestStatus.Testing -> Row(horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically) {
+                        CircularProgressIndicator(modifier = Modifier.size(11.dp), strokeWidth = 1.6.dp, color = palette.accent)
+                        Text("Testing reachability…", fontSize = 11.sp, color = palette.accent)
+                    }
+                    is HostTestStatus.Success -> {
+                        val tools = buildList {
+                            if (testStatus.capabilities.hasHerdr) add("herdr")
+                            if (testStatus.capabilities.hasMosh) add("mosh")
+                            if (testStatus.capabilities.hasTmux) add("tmux")
+                        }.joinToString(", ")
+                        Text(
+                            text = "OK · ${testStatus.rttMs}ms${if (tools.isNotEmpty()) " · $tools" else ""}",
+                            fontSize = 11.sp,
+                            color = StatusColors.Done,
+                        )
+                    }
+                    is HostTestStatus.Failed -> Text(
+                        text = "Failed: ${testStatus.message}",
+                        fontSize = 11.sp,
+                        color = StatusColors.Blocked,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    HostTestStatus.Idle -> Unit
+                }
+            }
+        }
+
+        Box {
+            Surface(
+                onClick = { menuOpen = true },
+                shape = CircleShape,
+                color = Color.Transparent,
+                modifier = Modifier.size(32.dp),
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(HcIcons.MoreVert, "Options", tint = palette.mutedFg, modifier = Modifier.size(17.dp))
+                }
+            }
+            DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+                DropdownMenuItem(text = { Text("Connect") }, onClick = { menuOpen = false; onConnect() })
+                DropdownMenuItem(text = { Text("Test Connection") }, onClick = { menuOpen = false; onTest() })
+                DropdownMenuItem(text = { Text("Edit") }, onClick = { menuOpen = false; onEdit() })
+                DropdownMenuItem(text = { Text("Duplicate") }, onClick = { menuOpen = false; onDuplicate() })
+                DropdownMenuItem(text = { Text("Delete", color = StatusColors.Blocked) }, onClick = { menuOpen = false; onDelete() })
+            }
+        }
     }
 }
 
@@ -328,7 +340,7 @@ fun HostsScreen(
 private fun HostActionButton(
     icon: androidx.compose.ui.graphics.vector.ImageVector,
     label: String,
-    tint: androidx.compose.ui.graphics.Color,
+    tint: Color,
     emphasized: Boolean = false,
     modifier: Modifier = Modifier,
     onClick: () -> Unit,
@@ -337,8 +349,8 @@ private fun HostActionButton(
     Surface(
         onClick = onClick,
         shape = RoundedCornerShape(12.dp),
-        color = if (emphasized) tint.copy(alpha = 0.18f) else palette.surface,
-        border = BorderStroke(0.85.dp, if (emphasized) tint.copy(alpha = 0.55f) else palette.border),
+        color = if (emphasized) tint.copy(alpha = 0.16f) else palette.surface,
+        border = BorderStroke(0.85.dp, if (emphasized) tint.copy(alpha = 0.5f) else palette.border),
         modifier = modifier,
     ) {
         Column(
@@ -347,170 +359,9 @@ private fun HostActionButton(
             verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
             Icon(icon, label, tint = tint, modifier = Modifier.size(17.dp))
-            Text(label, fontSize = 11.sp, fontWeight = FontWeight.Medium, color = palette.fg, maxLines = 1)
+            Text(label, fontSize = 11.5.sp, fontWeight = FontWeight.Medium, color = palette.fg, maxLines = 1)
         }
     }
-}
-
-@Composable
-private fun HostEditorDialog(
-    initial: HostProfile,
-    allHosts: List<HostProfile>,
-    sshKeys: List<SshKeyRecord>,
-    onDismiss: () -> Unit,
-    onSave: (HostProfile) -> Unit,
-) {
-    val palette = LocalHcPalette.current
-    var name by remember { mutableStateOf(initial.name) }
-    var host by remember { mutableStateOf(initial.host) }
-    var port by remember { mutableStateOf(initial.port.toString()) }
-    var username by remember { mutableStateOf(initial.username) }
-    var transport by remember { mutableStateOf(initial.transport) }
-    var auth by remember { mutableStateOf(initial.authMethod) }
-    var password by remember { mutableStateOf(initial.password) }
-    var keyId by remember { mutableStateOf(initial.keyId ?: sshKeys.firstOrNull()?.id) }
-    var jumpHostId by remember { mutableStateOf(initial.jumpHostId) }
-    var sessionName by remember { mutableStateOf(initial.herdrSession) }
-    var tmuxSession by remember { mutableStateOf(initial.tmuxSession) }
-
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        containerColor = palette.surface,
-        title = { Text(if (initial.host.isBlank()) "Add Host" else "Edit Host", color = palette.fg) },
-        text = {
-            Column(
-                modifier = Modifier.verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                OutlinedTextField(value = name, onValueChange = { name = it }, label = { Text("Display Name") }, singleLine = true)
-                OutlinedTextField(value = host, onValueChange = { host = it }, label = { Text("Host / IP") }, singleLine = true)
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedTextField(value = username, onValueChange = { username = it }, label = { Text("Username") }, singleLine = true, modifier = Modifier.weight(1f))
-                    OutlinedTextField(value = port, onValueChange = { port = it.filter(Char::isDigit) }, label = { Text("Port") }, singleLine = true, modifier = Modifier.weight(0.6f))
-                }
-
-                Text("Transport", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = palette.mutedFg)
-                Row(
-                    modifier = Modifier.horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    listOf(
-                        TransportMode.HERDR_CORE,
-                        TransportMode.MOSH,
-                        TransportMode.SSH_SHELL,
-                        TransportMode.TMUX,
-                        TransportMode.ETERNAL_TERMINAL,
-                    ).forEach { mode ->
-                        val selected = transport == mode
-                        Surface(
-                            onClick = { transport = mode },
-                            shape = RoundedCornerShape(8.dp),
-                            color = if (selected) palette.accent.copy(alpha = 0.2f) else palette.appBg,
-                            border = BorderStroke(0.85.dp, if (selected) palette.accent else palette.border),
-                        ) {
-                            Text(mode.badge.uppercase(), fontSize = 11.sp, color = if (selected) palette.accent else palette.fg, modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp))
-                        }
-                    }
-                }
-
-                if (transport == TransportMode.HERDR_CORE) {
-                    OutlinedTextField(value = sessionName, onValueChange = { sessionName = it }, label = { Text("Herdr Session (optional)") }, singleLine = true)
-                }
-                if (transport == TransportMode.TMUX) {
-                    OutlinedTextField(value = tmuxSession, onValueChange = { tmuxSession = it }, label = { Text("tmux Session Name") }, singleLine = true)
-                }
-
-                Text("Authentication", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = palette.mutedFg)
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    AuthMethod.entries.forEach { method ->
-                        val sel = auth == method
-                        Surface(
-                            onClick = { auth = method },
-                            shape = RoundedCornerShape(8.dp),
-                            color = if (sel) palette.accent.copy(alpha = 0.2f) else palette.appBg,
-                            border = BorderStroke(0.85.dp, if (sel) palette.accent else palette.border),
-                        ) {
-                            Text(method.displayName, fontSize = 10.5.sp, color = if (sel) palette.accent else palette.fg, modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp))
-                        }
-                    }
-                }
-
-                if (auth == AuthMethod.PASSWORD) {
-                    OutlinedTextField(
-                        value = password,
-                        onValueChange = { password = it },
-                        label = { Text("Password (encrypted in vault)") },
-                        visualTransformation = PasswordVisualTransformation(),
-                        singleLine = true,
-                    )
-                } else if (auth == AuthMethod.SSH_KEY && sshKeys.isNotEmpty()) {
-                    Text("SSH Key", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = palette.mutedFg)
-                    Row(
-                        modifier = Modifier.horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        sshKeys.forEach { k ->
-                            val sel = keyId == k.id
-                            Surface(
-                                onClick = { keyId = k.id },
-                                shape = RoundedCornerShape(8.dp),
-                                color = if (sel) palette.accent.copy(alpha = 0.2f) else palette.appBg,
-                                border = BorderStroke(0.85.dp, if (sel) palette.accent else palette.border),
-                            ) {
-                                Text("${k.name} (${k.algorithm})", fontSize = 10.sp, color = palette.fg, modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp))
-                            }
-                        }
-                    }
-                }
-
-                if (allHosts.isNotEmpty()) {
-                    Text("Jump Host / ProxyJump", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = palette.mutedFg)
-                    Row(
-                        modifier = Modifier.horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        Surface(
-                            onClick = { jumpHostId = null },
-                            shape = RoundedCornerShape(8.dp),
-                            color = if (jumpHostId == null) palette.accent.copy(alpha = 0.2f) else palette.appBg,
-                            border = BorderStroke(0.8.dp, palette.border),
-                        ) { Text("Direct", fontSize = 10.5.sp, color = palette.fg, modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp)) }
-                        allHosts.forEach { jh ->
-                            Surface(
-                                onClick = { jumpHostId = jh.id },
-                                shape = RoundedCornerShape(8.dp),
-                                color = if (jumpHostId == jh.id) palette.accent.copy(alpha = 0.2f) else palette.appBg,
-                                border = BorderStroke(0.8.dp, palette.border),
-                            ) { Text(jh.name.ifBlank { jh.host }, fontSize = 10.5.sp, color = palette.fg, modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp)) }
-                        }
-                    }
-                }
-            }
-        },
-        confirmButton = {
-            TextButton(
-                enabled = host.isNotBlank(),
-                onClick = {
-                    onSave(
-                        initial.copy(
-                            name = name.ifBlank { host },
-                            host = host.trim(),
-                            port = port.toIntOrNull() ?: 22,
-                            username = username.ifBlank { "root" }.trim(),
-                            transport = transport,
-                            authMethod = auth,
-                            password = password,
-                            keyId = keyId,
-                            jumpHostId = jumpHostId,
-                            herdrSession = sessionName.trim(),
-                            tmuxSession = tmuxSession.trim(),
-                        )
-                    )
-                },
-            ) { Text("Save") }
-        },
-        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
-    )
 }
 
 /**
@@ -519,12 +370,13 @@ private fun HostEditorDialog(
 @Composable
 fun SshKeysScreen(
     keys: List<SshKeyRecord>,
+    hosts: List<HostProfile> = emptyList(),
     knownHosts: List<KnownHostPin>,
     pivAwaitingTap: Boolean = false,
     lastPivCard: PivSmartCardManager.PivCardInfo? = null,
     onTogglePivTap: (Boolean) -> Unit = {},
     onGenerateKey: (name: String, algorithm: String) -> Unit,
-    onImportKey: (name: String, privPem: String, pubLine: String) -> Unit,
+    onImportKey: (name: String, privPem: String, pubLine: String, hasPassphrase: Boolean) -> Unit,
     onDeleteKey: (String) -> Unit,
     onRemoveKnownHost: (String) -> Unit,
     onToast: (String) -> Unit,
@@ -532,7 +384,9 @@ fun SshKeysScreen(
 ) {
     val palette = LocalHcPalette.current
     val clipboard = LocalClipboardManager.current
-    var showImport by remember { mutableStateOf(false) }
+    var showGenerateDialog by remember { mutableStateOf(false) }
+    var showImportDialog by remember { mutableStateOf(false) }
+    var keyPendingDelete by remember { mutableStateOf<SshKeyRecord?>(null) }
 
     LazyColumn(
         modifier = modifier.fillMaxSize().background(palette.appBg),
@@ -543,25 +397,24 @@ fun SshKeysScreen(
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 HostActionButton(
                     icon = HcIcons.Key,
-                    label = "+ Ed25519 Key",
+                    label = "Generate Key",
                     tint = palette.accent,
                     emphasized = true,
                     modifier = Modifier.weight(1f),
-                ) { onGenerateKey("hc-ed25519-${keys.size + 1}", "ED25519") }
-
+                    onClick = { showGenerateDialog = true },
+                )
                 HostActionButton(
                     icon = HcIcons.Clipboard,
-                    label = "Import Key",
-                    tint = palette.mutedFg,
+                    label = "Import PEM",
+                    tint = palette.previewBlue,
                     modifier = Modifier.weight(1f),
-                ) { showImport = true }
+                    onClick = { showImportDialog = true },
+                )
             }
         }
 
-        // NFC YubiKey PIV Hardware Smart Card Section
-        item {
-            SectionLabel("Hardware Security Key")
-        }
+        // NFC YubiKey PIV Hardware Security Key
+        item { SectionLabel("Hardware Security Key") }
         item {
             InsetCard(
                 borderColor = palette.accent.copy(alpha = 0.4f),
@@ -579,10 +432,7 @@ fun SshKeysScreen(
                             modifier = Modifier.weight(1f),
                         ) {
                             Box(
-                                modifier = Modifier
-                                    .size(34.dp)
-                                    .clip(RoundedCornerShape(9.dp))
-                                    .background(palette.accent.copy(alpha = 0.18f)),
+                                modifier = Modifier.size(34.dp).clip(RoundedCornerShape(9.dp)).background(palette.accent.copy(alpha = 0.18f)),
                                 contentAlignment = Alignment.Center,
                             ) {
                                 Icon(HcIcons.Lock, null, tint = palette.accent, modifier = Modifier.size(17.dp))
@@ -590,84 +440,99 @@ fun SshKeysScreen(
                             Column {
                                 Text("NFC YubiKey PIV", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = palette.fg)
                                 Text(
-                                    text = if (pivAwaitingTap) "Hold card against NFC antenna…" else "ISO-7816 APDU slot 9A certificate",
+                                    text = if (pivAwaitingTap) "Hold security key to NFC antenna…" else "ISO-7816 APDU slot 9A certificate",
                                     fontSize = 11.5.sp,
                                     color = palette.mutedFg,
                                 )
                             }
                         }
                         OutlinedButton(onClick = { onTogglePivTap(!pivAwaitingTap) }) {
-                            Text(if (pivAwaitingTap) "Cancel" else "Scan NFC", fontSize = 11.5.sp)
+                            Text(if (pivAwaitingTap) "Stop" else "Tap NFC", fontSize = 12.sp)
                         }
                     }
                     lastPivCard?.let { card ->
-                        Text("${card.slot.label} · ${card.algorithm}", fontSize = 11.5.sp, fontFamily = JetBrainsMonoFamily, color = palette.fg)
-                        Text(card.fingerprintSha256, fontSize = 10.sp, fontFamily = JetBrainsMonoFamily, color = palette.mutedFg)
-                        TextButton(onClick = {
-                            clipboard.setText(AnnotatedString(card.openSshPublicKey))
-                            onToast("Copied PIV OpenSSH public key")
-                        }) { Text("Copy PIV Public Key", fontSize = 11.5.sp) }
+                        Text(
+                            text = "Card: ${card.algorithm} · ${card.fingerprintSha256}",
+                            fontSize = 11.sp,
+                            fontFamily = JetBrainsMonoFamily,
+                            color = StatusColors.Done,
+                        )
                     }
                 }
             }
         }
 
-        item { SectionLabel("Encrypted Vault Keys (${keys.size})") }
-
+        // Encrypted Vault Keys
+        item { SectionLabel("Encrypted Key Vault (${keys.size})") }
         if (keys.isEmpty()) {
             item {
                 InsetCard {
-                    Text(
-                        text = "No SSH keys stored yet. Generate a hardware-encrypted Ed25519 keypair or import an existing OpenSSH key.",
-                        fontSize = 12.5.sp,
-                        color = palette.mutedFg,
-                        modifier = Modifier.padding(16.dp),
-                    )
+                    Column(
+                        modifier = Modifier.fillMaxWidth().padding(20.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Icon(HcIcons.Key, null, tint = palette.mutedFg, modifier = Modifier.size(24.dp))
+                        Text("No SSH keys stored", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = palette.fg)
+                        Text(
+                            "Generate an Ed25519 keypair or import an existing OpenSSH private key. Keys are sealed with Android Keystore AES-256-GCM.",
+                            fontSize = 12.sp,
+                            color = palette.mutedFg,
+                        )
+                    }
                 }
             }
         } else {
             item {
                 InsetCard {
                     keys.forEachIndexed { idx, key ->
-                        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                        val usedBy = hosts.filter { it.keyId == key.id }.map { it.displayName }
+                        Column(modifier = Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.SpaceBetween,
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
-                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    Text(key.name, fontWeight = FontWeight.SemiBold, fontSize = 14.sp, color = palette.fg)
-                                    CompactBadge(key.algorithm, palette.accent)
+                                Row(horizontalArrangement = Arrangement.spacedBy(7.dp), verticalAlignment = Alignment.CenterVertically) {
+                                    Text(key.name, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = palette.fg)
+                                    CompactBadge(key.algorithm, palette.minimizeYellow)
                                 }
-                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                    Surface(
-                                        onClick = {
-                                            clipboard.setText(AnnotatedString(key.publicKeyOpenSsh))
-                                            onToast("Copied public key")
-                                        },
-                                        shape = RoundedCornerShape(8.dp),
-                                        color = palette.appBg,
-                                        border = BorderStroke(0.75.dp, palette.border),
-                                    ) {
-                                        Text("Copy Pub", fontSize = 11.sp, color = palette.accent, modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp))
-                                    }
-                                    Surface(
-                                        onClick = { onDeleteKey(key.id) },
-                                        shape = RoundedCornerShape(8.dp),
-                                        color = StatusColors.Blocked.copy(alpha = 0.12f),
-                                    ) {
-                                        Icon(HcIcons.Close, "Delete", tint = StatusColors.Blocked, modifier = Modifier.padding(5.dp).size(13.dp))
-                                    }
-                                }
+                                Text(
+                                    text = if (usedBy.isEmpty()) "Unused" else "Used by ${usedBy.joinToString(", ")}",
+                                    fontSize = 11.sp,
+                                    color = if (usedBy.isEmpty()) palette.mutedFg else palette.sidebarGreen,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
                             }
                             Text(
                                 text = key.fingerprintSha256,
-                                fontSize = 10.5.sp,
+                                fontSize = 11.sp,
                                 fontFamily = JetBrainsMonoFamily,
                                 color = palette.mutedFg,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                OutlinedButton(
+                                    onClick = {
+                                        clipboard.setText(AnnotatedString(key.publicKeyOpenSsh))
+                                        onToast("Copied public key")
+                                    },
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                ) { Text("Copy Public", fontSize = 11.5.sp) }
+                                OutlinedButton(
+                                    onClick = {
+                                        clipboard.setText(AnnotatedString(key.privateKeyPem))
+                                        onToast("Copied private key")
+                                    },
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                ) { Text("Copy Private", fontSize = 11.5.sp) }
+                                Spacer(Modifier.weight(1f))
+                                TextButton(onClick = { keyPendingDelete = key }) {
+                                    Text("Delete", fontSize = 11.5.sp, color = StatusColors.Blocked)
+                                }
+                            }
                         }
                         if (idx < keys.lastIndex) HorizontalDivider(color = palette.border)
                     }
@@ -675,22 +540,34 @@ fun SshKeysScreen(
             }
         }
 
-        if (knownHosts.isNotEmpty()) {
-            item { SectionLabel("Pinned Known Hosts (TOFU · ${knownHosts.size})") }
+        // Known Hosts (TOFU Pins)
+        item { SectionLabel("Pinned Host Keys · TOFU (${knownHosts.size})") }
+        if (knownHosts.isEmpty()) {
+            item {
+                InsetCard {
+                    Text(
+                        text = "Host SHA-256 fingerprints are pinned automatically on first verified SSH sign-in.",
+                        fontSize = 12.sp,
+                        color = palette.mutedFg,
+                        modifier = Modifier.padding(14.dp),
+                    )
+                }
+            }
+        } else {
             item {
                 InsetCard {
                     knownHosts.forEachIndexed { idx, pin ->
                         Row(
-                            modifier = Modifier.fillMaxWidth().padding(14.dp),
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 11.dp),
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text("${pin.hostPort} (${pin.algorithm})", fontSize = 12.5.sp, fontFamily = JetBrainsMonoFamily, color = palette.fg)
-                                Text(pin.fingerprintSha256, fontSize = 10.sp, fontFamily = JetBrainsMonoFamily, color = palette.mutedFg, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text(pin.hostPort, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, fontFamily = JetBrainsMonoFamily, color = palette.fg)
+                                Text(pin.fingerprintSha256, fontSize = 10.5.sp, fontFamily = JetBrainsMonoFamily, color = palette.mutedFg, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             }
                             TextButton(onClick = { onRemoveKnownHost(pin.hostPort) }) {
-                                Text("Unpin", color = StatusColors.Blocked, fontSize = 11.5.sp)
+                                Text("Forget", fontSize = 12.sp, color = StatusColors.Blocked)
                             }
                         }
                         if (idx < knownHosts.lastIndex) HorizontalDivider(color = palette.border)
@@ -700,28 +577,107 @@ fun SshKeysScreen(
         }
     }
 
-    if (showImport) {
-        var name by remember { mutableStateOf("") }
-        var priv by remember { mutableStateOf("") }
-        var pub by remember { mutableStateOf("") }
+    if (showGenerateDialog) {
+        var keyName by remember { mutableStateOf("herdr-key-${keys.size + 1}") }
+        var algo by remember { mutableStateOf("ED25519") }
         AlertDialog(
-            onDismissRequest = { showImport = false },
+            onDismissRequest = { showGenerateDialog = false },
             containerColor = palette.surface,
-            title = { Text("Import SSH Key", color = palette.fg) },
+            title = { Text("Generate SSH Keypair", color = palette.fg) },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedTextField(value = name, onValueChange = { name = it }, label = { Text("Key Name") }, singleLine = true)
-                    OutlinedTextField(value = priv, onValueChange = { priv = it }, label = { Text("Private Key PEM / OpenSSH") }, minLines = 3)
-                    OutlinedTextField(value = pub, onValueChange = { pub = it }, label = { Text("Public Key (optional)") }, singleLine = true)
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    OutlinedTextField(value = keyName, onValueChange = { keyName = it }, label = { Text("Key Name") }, singleLine = true)
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        listOf("ED25519", "ECDSA", "RSA").forEach { a ->
+                            val sel = algo == a
+                            Surface(
+                                onClick = { algo = a },
+                                shape = RoundedCornerShape(9.dp),
+                                color = if (sel) palette.accent.copy(alpha = 0.16f) else palette.appBg,
+                                border = BorderStroke(0.85.dp, if (sel) palette.accent else palette.border),
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                Box(Modifier.padding(vertical = 8.dp), contentAlignment = Alignment.Center) {
+                                    Text(a, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = if (sel) palette.accent else palette.fg)
+                                }
+                            }
+                        }
+                    }
                 }
             },
             confirmButton = {
-                TextButton(enabled = priv.isNotBlank(), onClick = {
-                    onImportKey(name, priv, pub)
-                    showImport = false
-                }) { Text("Import") }
+                Button(onClick = { onGenerateKey(keyName, algo); showGenerateDialog = false }) { Text("Generate") }
             },
-            dismissButton = { TextButton(onClick = { showImport = false }) { Text("Cancel") } },
+            dismissButton = { TextButton(onClick = { showGenerateDialog = false }) { Text("Cancel") } },
+        )
+    }
+
+    if (showImportDialog) {
+        var name by remember { mutableStateOf("") }
+        var privPem by remember { mutableStateOf("") }
+        var pubLine by remember { mutableStateOf("") }
+        var hasPass by remember { mutableStateOf(false) }
+        AlertDialog(
+            onDismissRequest = { showImportDialog = false },
+            containerColor = palette.surface,
+            title = { Text("Import SSH Private Key", color = palette.fg) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(value = name, onValueChange = { name = it }, label = { Text("Name") }, singleLine = true)
+                    OutlinedTextField(
+                        value = privPem,
+                        onValueChange = { privPem = it },
+                        label = { Text("Private Key PEM") },
+                        placeholder = { Text("-----BEGIN OPENSSH PRIVATE KEY-----") },
+                        minLines = 3,
+                        maxLines = 5,
+                    )
+                    OutlinedTextField(
+                        value = pubLine,
+                        onValueChange = { pubLine = it },
+                        label = { Text("Public Key (optional)") },
+                        singleLine = true,
+                    )
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.clickable { hasPass = !hasPass }) {
+                        Checkbox(checked = hasPass, onCheckedChange = { hasPass = it })
+                        Text("Key is encrypted with a passphrase", fontSize = 12.sp, color = palette.fg)
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    enabled = privPem.contains("PRIVATE KEY"),
+                    onClick = { onImportKey(name, privPem, pubLine, hasPass); showImportDialog = false },
+                ) { Text("Import") }
+            },
+            dismissButton = { TextButton(onClick = { showImportDialog = false }) { Text("Cancel") } },
+        )
+    }
+
+    keyPendingDelete?.let { victim ->
+        val usedBy = hosts.filter { it.keyId == victim.id }
+        AlertDialog(
+            onDismissRequest = { keyPendingDelete = null },
+            containerColor = palette.surface,
+            title = { Text("Delete ${victim.name}?", color = palette.fg) },
+            text = {
+                Text(
+                    text = if (usedBy.isNotEmpty()) {
+                        "This key is used by ${usedBy.joinToString { it.displayName }}. Deleting it will unlink it from those hosts."
+                    } else {
+                        "Permanently remove this key from your encrypted vault?"
+                    },
+                    fontSize = 13.sp,
+                    color = palette.mutedFg,
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = { keyPendingDelete = null; onDeleteKey(victim.id) },
+                    colors = ButtonDefaults.buttonColors(containerColor = StatusColors.Blocked, contentColor = Color.White),
+                ) { Text("Delete") }
+            },
+            dismissButton = { TextButton(onClick = { keyPendingDelete = null }) { Text("Cancel") } },
         )
     }
 }

@@ -561,7 +561,7 @@ private fun FileBrowserBody(
 @Composable
 fun WebPreviewScreen(
     gateway: HostGatewayState,
-    isDemoMode: Boolean = false,
+    isConnected: Boolean = false,
     onStartForward: (remotePort: Int) -> Unit,
     onStopForward: (localPort: Int) -> Unit,
     onUrlChange: (String) -> Unit,
@@ -581,14 +581,16 @@ fun WebPreviewScreen(
                 .padding(horizontal = 14.dp, vertical = 10.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            // Quick running host servers strip
+            // Live discovered servers + common presets strip
             Row(
                 modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                listOf(3000 to "Next.js", 5173 to "Vite", 8080 to "API").forEach { (preset, label) ->
-                    val selected = urlInput.contains(":$preset")
+                val discoveredPorts = gateway.discoveredServers.map { it.port to it.processName }
+                val presets = if (discoveredPorts.isNotEmpty()) discoveredPorts else listOf(3000 to "Next.js", 5173 to "Vite", 8080 to "API")
+                presets.forEach { (preset, label) ->
+                    val selected = gateway.activeForwards.any { it.remotePort == preset } || urlInput.contains(":$preset")
                     Surface(
                         onClick = { portInput = preset.toString(); onStartForward(preset) },
                         shape = RoundedCornerShape(9.dp),
@@ -664,8 +666,7 @@ fun WebPreviewScreen(
         }
         HorizontalDivider(color = palette.border)
 
-        if (isDemoMode && gateway.activeForwards.isEmpty()) {
-            // Crisp interactive preview stage in Demo mode
+        if (!isConnected && gateway.activeForwards.isEmpty()) {
             Box(
                 modifier = Modifier.weight(1f).fillMaxWidth().padding(16.dp),
                 contentAlignment = Alignment.Center,
@@ -687,7 +688,7 @@ fun WebPreviewScreen(
                         }
                         Text("Local Dev Server Tunnel", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = palette.fg)
                         Text(
-                            text = "Pointing at ${gateway.webPreviewUrl}. Connect an SSH/Herdr host and pick any port above to tunnel localhost dev servers directly into this browser without public exposure.",
+                            text = "Connect an SSH or Herdr host and tap any port chip above to tunnel remote localhost dev servers straight into this embedded preview.",
                             fontSize = 12.5.sp,
                             color = palette.mutedFg,
                         )

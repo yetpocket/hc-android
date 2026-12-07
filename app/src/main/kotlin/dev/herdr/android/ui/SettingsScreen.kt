@@ -82,14 +82,16 @@ enum class SettingsSubPage(val title: String) {
 fun SettingsScreen(
     settings: AppSettings,
     whisperState: WhisperUiState,
-    hostsCount: Int = 3,
+    hostsCount: Int = 0,
     keysCount: Int = 0,
+    knownHostsCount: Int = 0,
     initialSubPage: SettingsSubPage = SettingsSubPage.OVERVIEW,
     onBackToHome: () -> Unit = {},
     onOpenPalette: () -> Unit = {},
     onOpenHosts: () -> Unit = {},
     onOpenKeys: () -> Unit = {},
     onOpenDrawRune: () -> Unit = {},
+    onOpenOnboarding: () -> Unit = {},
     onUpdateSettings: ((AppSettings) -> AppSettings) -> Unit,
     onImportThemeJson: (String) -> Boolean,
     onPickCustomFont: () -> Unit,
@@ -120,8 +122,10 @@ fun SettingsScreen(
                 whisperState = whisperState,
                 hostsCount = hostsCount,
                 keysCount = keysCount,
+                knownHostsCount = knownHostsCount,
                 onOpenHosts = onOpenHosts,
                 onOpenKeys = onOpenKeys,
+                onOpenOnboarding = onOpenOnboarding,
                 onSelectSubPage = { subPage = it },
                 onUpdateSettings = onUpdateSettings,
             )
@@ -142,8 +146,10 @@ private fun SettingsOverviewPage(
     whisperState: WhisperUiState,
     hostsCount: Int,
     keysCount: Int,
+    knownHostsCount: Int,
     onOpenHosts: () -> Unit,
     onOpenKeys: () -> Unit,
+    onOpenOnboarding: () -> Unit,
     onSelectSubPage: (SettingsSubPage) -> Unit,
     onUpdateSettings: ((AppSettings) -> AppSettings) -> Unit,
 ) {
@@ -252,7 +258,7 @@ private fun SettingsOverviewPage(
         // Voice & Security
         item {
             Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
-                SectionLabel("Voice & Security")
+                SectionLabel("Agents, Voice & Security")
                 InsetCard {
                     SettingsNavRow(
                         icon = HcIcons.Mic,
@@ -263,20 +269,43 @@ private fun SettingsOverviewPage(
                     )
                     HorizontalDivider(color = palette.border, modifier = Modifier.padding(start = 54.dp))
                     ToggleRow(
+                        title = "Auto-Reconnect Sessions",
+                        subtitle = "Automatically reconnect SSH / Herdr after network changes",
+                        checked = settings.autoReconnectEnabled,
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                    ) { v -> onUpdateSettings { it.copy(autoReconnectEnabled = v) } }
+                    HorizontalDivider(color = palette.border, modifier = Modifier.padding(start = 54.dp))
+                    ToggleRow(
                         title = "Biometric App Lock",
                         subtitle = "Require fingerprint, face, or PIN to unlock",
                         checked = settings.biometricLockEnabled,
                         modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
                     ) { v -> onUpdateSettings { it.copy(biometricLockEnabled = v) } }
+                    HorizontalDivider(color = palette.border, modifier = Modifier.padding(start = 54.dp))
+                    SettingsNavRow(
+                        icon = HcIcons.Shield,
+                        iconBg = palette.sidebarGreen,
+                        title = "Known Hosts (TOFU Pins)",
+                        value = "$knownHostsCount pinned",
+                        onClick = onOpenKeys,
+                    )
                 }
             }
         }
 
-        // Native Engines Telemetry Card
+        // About & Setup Guide
         item {
             Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
-                SectionLabel("Native Engines")
+                SectionLabel("About & Native Engines")
                 InsetCard {
+                    SettingsNavRow(
+                        icon = HcIcons.Sparkles,
+                        iconBg = palette.accent,
+                        title = "Run Setup Guide",
+                        value = "Onboarding",
+                        onClick = onOpenOnboarding,
+                    )
+                    HorizontalDivider(color = palette.border, modifier = Modifier.padding(start = 54.dp))
                     Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         EngineTelemetryLine("Terminal VT", if (GhosttyNativeBridge.isAvailable) "libghostty.so + Kitty/Sixel" else "JVM VT220 + Kitty/Sixel", GhosttyNativeBridge.isAvailable)
                         EngineTelemetryLine("Mosh SSP", if (MoshNativeClient.isAvailable) "libhc_mosh.so (OpenSSL OCB)" else "SSH fallback", MoshNativeClient.isAvailable)

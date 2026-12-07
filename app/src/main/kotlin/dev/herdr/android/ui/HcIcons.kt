@@ -874,4 +874,139 @@ object HcIcons {
             curveTo(17f, 13.5f, 13f, 14f, 7f, 15f)
         }
     }
+
+    val Laptop: ImageVector by lazy {
+        strokeIcon("Laptop") {
+            moveTo(5f, 6f)
+            horizontalLineTo(19f)
+            verticalLineTo(16f)
+            horizontalLineTo(5f)
+            close()
+            moveTo(2.5f, 18.5f)
+            horizontalLineTo(21.5f)
+        }
+    }
+
+    val Cloud: ImageVector by lazy {
+        strokeIcon("Cloud") {
+            moveTo(7f, 18f)
+            horizontalLineTo(17.5f)
+            curveTo(19.7f, 18f, 21f, 16.5f, 21f, 14.6f)
+            curveTo(21f, 12.8f, 19.6f, 11.4f, 17.8f, 11.2f)
+            curveTo(17.4f, 8.2f, 14.9f, 6f, 12f, 6f)
+            curveTo(9.3f, 6f, 7.1f, 7.9f, 6.5f, 10.5f)
+            curveTo(4.5f, 10.9f, 3f, 12.6f, 3f, 14.5f)
+            curveTo(3f, 16.5f, 4.7f, 18f, 7f, 18f)
+        }
+    }
+
+    val Database: ImageVector by lazy {
+        strokeIcon("Database") {
+            moveTo(5f, 7f)
+            curveTo(5f, 5.3f, 8.1f, 4f, 12f, 4f)
+            curveTo(15.9f, 4f, 19f, 5.3f, 19f, 7f)
+            curveTo(19f, 8.7f, 15.9f, 10f, 12f, 10f)
+            curveTo(8.1f, 10f, 5f, 8.7f, 5f, 7f)
+            moveTo(5f, 7f)
+            verticalLineTo(17f)
+            curveTo(5f, 18.7f, 8.1f, 20f, 12f, 20f)
+            curveTo(15.9f, 20f, 19f, 18.7f, 19f, 17f)
+            verticalLineTo(7f)
+            moveTo(5f, 12f)
+            curveTo(5f, 13.7f, 8.1f, 15f, 12f, 15f)
+            curveTo(15.9f, 15f, 19f, 13.7f, 19f, 12f)
+        }
+    }
+
+    val Bell: ImageVector by lazy {
+        strokeIcon("Bell") {
+            moveTo(6f, 16f)
+            horizontalLineTo(18f)
+            lineTo(16.8f, 13.8f)
+            verticalLineTo(10f)
+            curveTo(16.8f, 7.2f, 14.7f, 5f, 12f, 5f)
+            curveTo(9.3f, 5f, 7.2f, 7.2f, 7.2f, 10f)
+            verticalLineTo(13.8f)
+            close()
+            moveTo(10f, 18.5f)
+            curveTo(10.5f, 19.6f, 13.5f, 19.6f, 14f, 18.5f)
+        }
+    }
+
+    val Shield: ImageVector by lazy {
+        strokeIcon("Shield") {
+            moveTo(12f, 3.5f)
+            lineTo(19f, 6.5f)
+            verticalLineTo(12f)
+            curveTo(19f, 16.2f, 16f, 19.2f, 12f, 20.8f)
+            curveTo(8f, 19.2f, 5f, 16.2f, 5f, 12f)
+            verticalLineTo(6.5f)
+            close()
+        }
+    }
+
+    val Activity: ImageVector by lazy {
+        strokeIcon("Activity") {
+            moveTo(3f, 12f)
+            horizontalLineTo(7f)
+            lineTo(9.5f, 6f)
+            lineTo(14.5f, 18f)
+            lineTo(17f, 12f)
+            horizontalLineTo(21f)
+        }
+    }
+
+    val MoreVert: ImageVector by lazy {
+        strokeIcon("MoreVert") {
+            moveTo(12f, 5.5f); arcTo(0.8f, 0.8f, 0f, true, false, 12f, 7.1f); arcTo(0.8f, 0.8f, 0f, true, false, 12f, 5.5f)
+            moveTo(12f, 11.2f); arcTo(0.8f, 0.8f, 0f, true, false, 12f, 12.8f); arcTo(0.8f, 0.8f, 0f, true, false, 12f, 11.2f)
+            moveTo(12f, 16.9f); arcTo(0.8f, 0.8f, 0f, true, false, 12f, 18.5f); arcTo(0.8f, 0.8f, 0f, true, false, 12f, 16.9f)
+        }
+    }
+
+    val Edit: ImageVector by lazy {
+        strokeIcon("Edit") {
+            moveTo(4f, 20f)
+            horizontalLineTo(8f)
+            lineTo(18.5f, 9.5f)
+            lineTo(14.5f, 5.5f)
+            lineTo(4f, 16f)
+            close()
+        }
+    }
+
+    val Trash: ImageVector by lazy {
+        strokeIcon("Trash") {
+            moveTo(5f, 7f)
+            horizontalLineTo(19f)
+            moveTo(9f, 7f)
+            verticalLineTo(5f)
+            horizontalLineTo(15f)
+            verticalLineTo(7f)
+            moveTo(7f, 7f)
+            lineTo(8f, 19f)
+            horizontalLineTo(16f)
+            lineTo(17f, 7f)
+        }
+    }
+
+    fun forHostIcon(iconId: String): ImageVector = when (iconId.lowercase()) {
+        "terminal" -> Terminal
+        "laptop" -> Laptop
+        "cloud" -> Cloud
+        "cpu" -> Cpu
+        "database" -> Database
+        "globe" -> Globe
+        else -> Server
+    }
+
+    val hostIconOptions: List<Pair<String, String>> = listOf(
+        "server" to "Server",
+        "terminal" to "Terminal",
+        "laptop" to "Laptop",
+        "cloud" to "Cloud",
+        "cpu" to "GPU / Node",
+        "database" to "Database",
+        "globe" to "Web Host",
+    )
 }

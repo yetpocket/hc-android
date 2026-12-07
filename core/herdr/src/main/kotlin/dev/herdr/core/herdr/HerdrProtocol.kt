@@ -196,11 +196,8 @@ class HerdrProtocol(
         return deferred.await()
     }
 
-    fun registerStream(channel: Long): Channel<StreamEvent> {
-        val ch = Channel<StreamEvent>(capacity = Channel.UNLIMITED)
-        streams[channel] = ch
-        return ch
-    }
+    fun registerStream(channel: Long): Channel<StreamEvent> =
+        streams.computeIfAbsent(channel) { Channel(capacity = Channel.UNLIMITED) }
 
     fun unregisterStream(channel: Long) {
         streams.remove(channel)?.close()
@@ -283,7 +280,7 @@ class HerdrProtocol(
     }
 
     private fun handleStreamFrame(frame: HerdrFrame.Frame) {
-        val ch = streams[frame.channel] ?: return
+        val ch = streams.computeIfAbsent(frame.channel) { Channel(capacity = Channel.UNLIMITED) }
         when (frame.kind) {
             HerdrFrame.KIND_DATA -> {
                 ch.trySend(StreamEvent.Data(frame.payload))

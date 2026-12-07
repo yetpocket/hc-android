@@ -2,7 +2,6 @@ package dev.herdr.core.transport
 
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonObject
@@ -13,12 +12,12 @@ import java.util.UUID
 
 @Serializable
 enum class TransportMode(val displayName: String, val badge: String) {
+    AUTO("Auto (Herdr / Mosh / SSH)", "auto"),
     HERDR_CORE("Herdr Core (hc connect)", "herdr"),
+    MOSH("Mosh (Roaming UDP)", "mosh"),
     SSH_SHELL("SSH Terminal", "ssh"),
     TMUX("SSH + tmux", "tmux"),
-    MOSH("Mosh (Roaming UDP)", "mosh"),
     ETERNAL_TERMINAL("Eternal Terminal (ET)", "et"),
-    DEMO_LOCAL("Demo Workspace (Local)", "demo"),
 }
 
 @Serializable
@@ -27,6 +26,19 @@ enum class AuthMethod(val displayName: String) {
     PASSWORD("Password"),
     KEYBOARD_INTERACTIVE("Keyboard-Interactive / 2FA"),
     NFC_PIV_SMARTCARD("NFC YubiKey PIV"),
+}
+
+@Serializable
+enum class AgentKeyScope(val displayName: String) {
+    CONNECTION("Connection key only"),
+    ALL("All vault keys"),
+}
+
+@Serializable
+enum class AgentApprovalPolicy(val displayName: String) {
+    ASK("Ask every time"),
+    SESSION("Once per session"),
+    AUTO("Allow automatically"),
 }
 
 @Serializable
@@ -42,10 +54,11 @@ data class PortForwardRule(
 data class HostProfile(
     val id: String = UUID.randomUUID().toString(),
     val name: String,
+    val icon: String = "server", // server | terminal | laptop | cloud | cpu | database | globe
     val host: String,
     val port: Int = 22,
     val username: String = "root",
-    val transport: TransportMode = TransportMode.HERDR_CORE,
+    val transport: TransportMode = TransportMode.AUTO,
     val authMethod: AuthMethod = AuthMethod.SSH_KEY,
     val keyId: String? = null,
     val password: String = "",
@@ -54,16 +67,25 @@ data class HostProfile(
     val tmuxSession: String = "",
     val jumpHostId: String? = null,
     val agentForwarding: Boolean = false,
+    val agentKeyScope: AgentKeyScope = AgentKeyScope.CONNECTION,
+    val agentApprovalPolicy: AgentApprovalPolicy = AgentApprovalPolicy.ASK,
+    val moshPortRange: String = "",
+    val moshPath: String = "",
+    val moshUseRemoteIp: Boolean = false,
+    val etPort: Int = 2022,
+    val hookPort: Int = 0,
+    val isPaired: Boolean = false,
     val portForwards: List<PortForwardRule> = emptyList(),
     val lastConnectedMs: Long = 0L,
 ) {
     val targetLabel: String
-        get() = if (transport == TransportMode.DEMO_LOCAL) {
-            "Built-in Interactive Herdr Demo"
-        } else {
+        get() {
             val portPart = if (port == 22) "" else ":$port"
-            "$username@$host$portPart"
+            return "$username@$host$portPart"
         }
+
+    val displayName: String
+        get() = name.ifBlank { host }
 }
 
 @Serializable
@@ -101,6 +123,43 @@ data class RemoteFileEntry(
     val sizeBytes: Long,
     val modifiedEpochSec: Long,
     val permissions: String,
+)
+
+data class RemoteDevServer(
+    val hostId: String,
+    val hostName: String,
+    val port: Int,
+    val processName: String,
+    val bindAddress: String = "127.0.0.1",
+)
+
+data class HostCapabilities(
+    val remoteHostname: String = "",
+    val hasHerdr: Boolean = false,
+    val hasMosh: Boolean = false,
+    val hasTmux: Boolean = false,
+    val hasEt: Boolean = false,
+)
+
+data class HostProbeResult(
+    val reachable: Boolean,
+    val authenticated: Boolean,
+    val rttMs: Long = 0L,
+    val capabilities: HostCapabilities = HostCapabilities(),
+    val error: String? = null,
+)
+
+data class HostMetricsSnapshot(
+    val hostname: String,
+    val osInfo: String,
+    val uptime: String,
+    val cpuCores: Int,
+    val loadAvg: String,
+    val memUsedMb: Long,
+    val memTotalMb: Long,
+    val diskUsedPercent: Int,
+    val diskSummary: String,
+    val capturedAtMs: Long = System.currentTimeMillis(),
 )
 
 /**
@@ -150,6 +209,7 @@ object HostUriParser {
         val session = obj["session"]?.jsonPrimitive?.contentOrNull.orEmpty()
         val transportStr = obj["transport"]?.jsonPrimitive?.contentOrNull?.lowercase()
         val transport = when (transportStr) {
+            "auto" -> TransportMode.AUTO
             "mosh" -> TransportMode.MOSH
             "et", "eternal" -> TransportMode.ETERNAL_TERMINAL
             "tmux" -> TransportMode.TMUX
@@ -163,6 +223,7 @@ object HostUriParser {
             username = user,
             transport = transport,
             herdrSession = session,
+            isPaired = transport == TransportMode.HERDR_CORE,
         )
     }.getOrNull()
 
@@ -174,7 +235,9 @@ object HostUriParser {
         val user = params["user"] ?: uri.userInfo?.substringBefore(':') ?: "root"
         val name = params["name"] ?: host
         val session = params["session"].orEmpty()
+        val isPairScheme = uri.scheme.equals("hc", true) || uri.scheme.equals("herdr", true)
         val transport = when (params["transport"]?.lowercase()) {
+            "auto" -> TransportMode.AUTO
             "mosh" -> TransportMode.MOSH
             "et" -> TransportMode.ETERNAL_TERMINAL
             "tmux" -> TransportMode.TMUX
@@ -188,6 +251,7 @@ object HostUriParser {
             username = user,
             transport = transport,
             herdrSession = session,
+            isPaired = isPairScheme,
         )
     }.getOrNull()
 

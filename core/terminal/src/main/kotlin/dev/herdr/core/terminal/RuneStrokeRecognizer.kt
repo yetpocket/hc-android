@@ -87,7 +87,7 @@ object RuneStrokeRecognizer {
         templates: List<GestureRune> = defaultRunes,
         minScore: Double = 0.58,
     ): MatchResult? {
-        if (rawPoints.size < 4 || templates.isEmpty()) return null
+        if (rawPoints.size < 3 || templates.isEmpty()) return null
         val candidate = normalize(rawPoints)
         var best: GestureRune? = null
         var bestDist = Double.POSITIVE_INFINITY

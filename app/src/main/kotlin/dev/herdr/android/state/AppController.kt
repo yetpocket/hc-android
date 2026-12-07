@@ -32,21 +32,26 @@ import dev.herdr.core.terminal.TerminalShortcut
 import dev.herdr.core.terminal.TerminalThemes
 import dev.herdr.core.terminal.TranscriptionRecord
 import dev.herdr.core.terminal.VtEmulator
+import dev.herdr.core.transport.AuthMethod
 import dev.herdr.core.transport.BonjourSshDiscovery
 import dev.herdr.core.transport.DiscoveredSshServer
 import dev.herdr.core.transport.EncryptedKeyStore
+import dev.herdr.core.transport.HostMetricsSnapshot
+import dev.herdr.core.transport.HostProbeResult
 import dev.herdr.core.transport.HostProfile
 import dev.herdr.core.transport.HostUriParser
 import dev.herdr.core.transport.KnownHostPin
 import dev.herdr.core.transport.MoshNativeClient
 import dev.herdr.core.transport.NetworkRoamingMonitor
 import dev.herdr.core.transport.PivSmartCardManager
+import dev.herdr.core.transport.RemoteDevServer
 import dev.herdr.core.transport.RemoteFileEntry
 import dev.herdr.core.transport.RemoteSessionCandidate
 import dev.herdr.core.transport.SshConnection
 import dev.herdr.core.transport.SshConnector
 import dev.herdr.core.transport.SshKeyRecord
 import dev.herdr.core.transport.TransportMode
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -54,32 +59,41 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicInteger
 
 enum class AppDestination(val title: String) {
+    ONBOARDING("Welcome"),
     HOME("Home"),
-    WORKSPACE("Terminal"),
     INBOX("Inbox"),
+    INBOX_DETAIL("Agent Activity"),
+    WORKSPACE("Terminal"),
+    CONNECT("Connection"),
+    HOST_PAIR("Pair Host"),
+    HOSTS("Hosts"),
+    SSH_KEYS("SSH Keys"),
     DIFF("Changes"),
     FILES("Files"),
     WEB_PREVIEW("Preview"),
-    HOSTS("Hosts"),
-    SSH_KEYS("SSH Keys"),
     SETTINGS("Settings"),
 }
 
 enum class ViewportMode { TERMINAL, CHAT }
 
 sealed class ConnectionStatus {
-    data object Demo : ConnectionStatus()
+    data object Disconnected : ConnectionStatus()
     data class Connecting(val hostName: String, val detail: String) : ConnectionStatus()
     data class Connected(val host: HostProfile, val detail: String) : ConnectionStatus()
+    data class Reconnecting(val host: HostProfile, val countdownSec: Int, val message: String) : ConnectionStatus()
     data class Error(val hostName: String, val message: String) : ConnectionStatus()
 }
 
@@ -96,7 +110,7 @@ data class HostGatewayState(
     val diffError: String? = null,
     val stagedDiffPaths: Set<String> = emptySet(),
     val discardedDiffPaths: Set<String> = emptySet(),
-    val currentPath: String = "/srv/work/hc-android",
+    val currentPath: String = "~",
     val files: List<RemoteFileEntry> = emptyList(),
     val filesLoading: Boolean = false,
     val previewFilePath: String? = null,
@@ -104,6 +118,8 @@ data class HostGatewayState(
     val activeForwards: List<SshConnection.ActiveForward> = emptyList(),
     val webPreviewUrl: String = "http://127.0.0.1:3000",
     val remoteSessions: List<RemoteSessionCandidate> = emptyList(),
+    val discoveredServers: List<RemoteDevServer> = emptyList(),
+    val serversLoading: Boolean = false,
 )
 
 data class WhisperUiState(
@@ -118,14 +134,24 @@ data class WhisperUiState(
 
 data class HcUiState(
     val destination: AppDestination = AppDestination.HOME,
-    val homePageIndex: Int = 0, // 0 = Home, 1 = Inbox & Usages
-    val inboxTabIndex: Int = 0, // 0 = Inbox, 1 = Usages
+    val backStackDestination: AppDestination = AppDestination.HOME,
+    val homePageIndex: Int = 0, // HomeV1: 0=Home, 1=Inbox/Usages; HomeV2: 0=Inbox, 1=Spaces
+    val inboxTabIndex: Int = 0, // 0=Inbox, 1=Usages
+    val selectedInboxEntryId: String? = null,
+    val homeHostFilterId: String? = null, // null = All hosts
+    val homeSearchQuery: String = "",
+    val homeReorderMode: Boolean = false,
+    val editingHost: HostProfile? = null, // null = creating new host in CONNECT screen
+    val activeSessionKey: String? = null,
+    val activeSessions: List<ActiveSessionSummary> = emptyList(),
     val viewportMode: ViewportMode = ViewportMode.TERMINAL,
     val paneViewportModes: Map<String, ViewportMode> = emptyMap(),
-    val connectionStatus: ConnectionStatus = ConnectionStatus.Demo,
+    val connectionStatus: ConnectionStatus = ConnectionStatus.Disconnected,
+    val activeSessionState: SessionConnectionState = SessionConnectionState.Idle,
     val moshTelemetry: MoshNativeClient.Telemetry? = null,
     val workspace: HerdrWorkspace = HerdrWorkspace(),
     val chatSessions: Map<String, AgentChatSession> = emptyMap(),
+    val inboxEntries: List<InboxEntry> = emptyList(),
     val agentUsages: List<AgentUsageQuota> = emptyList(),
     val archivedInboxAddresses: Set<String> = emptySet(),
     val commandHistory: List<String> = emptyList(),
@@ -135,16 +161,26 @@ data class HcUiState(
     val rightClickArmed: Boolean = false,
     val isAppLocked: Boolean = false,
     val hosts: List<HostProfile> = emptyList(),
+    val hostTestResults: Map<String, HostTestStatus> = emptyMap(),
     val sshKeys: List<SshKeyRecord> = emptyList(),
     val knownHosts: List<KnownHostPin> = emptyList(),
     val bonjourServers: List<DiscoveredSshServer> = emptyList(),
     val isScanningLan: Boolean = false,
     val pivAwaitingTap: Boolean = false,
     val lastPivCard: PivSmartCardManager.PivCardInfo? = null,
+    val pendingAuthPrompt: AuthPromptRequest? = null,
     val pendingAgentSign: AgentSignApprovalRequest? = null,
     val whisper: WhisperUiState = WhisperUiState(),
     val gateway: HostGatewayState = HostGatewayState(),
+    val activeHostMetrics: HostMetricsSnapshot? = null,
+    val metricsLoading: Boolean = false,
     val toastMessage: String? = null,
+    val showConnectChooserSheet: Boolean = false,
+    val showHomeStyleSheet: Boolean = false,
+    val showHomeServersSheet: Boolean = false,
+    val showLocalSshSheet: Boolean = false,
+    val showSessionDetailsSheet: Boolean = false,
+    val showHostMetricsSheet: Boolean = false,
     val showCommandPalette: Boolean = false,
     val showShortcutsSheet: Boolean = false,
     val showDictationSheet: Boolean = false,
@@ -154,7 +190,65 @@ data class HcUiState(
     val showZenRing: Boolean = false,
     val showHistorySheet: Boolean = false,
     val showJumpToSheet: Boolean = false,
-)
+) {
+    val activeHost: HostProfile?
+        get() {
+            val activeKey = activeSessionKey ?: return null
+            val hostId = activeSessions.firstOrNull { it.sessionKey == activeKey }?.hostId ?: return null
+            return hosts.firstOrNull { it.id == hostId }
+        }
+}
+
+private class LiveSessionRuntime(
+    val sessionKey: String,
+    var host: HostProfile,
+    var resolvedTransport: TransportMode = host.transport,
+    var connectionState: SessionConnectionState = SessionConnectionState.Connecting("Connecting…"),
+    var sshConnection: SshConnection? = null,
+    var herdrProtocol: HerdrProtocol? = null,
+    var herdrClient: HerdrClient? = null,
+    var herdrStreamHandle: SshConnection.StreamHandle? = null,
+    var directShellHandle: SshConnection.StreamHandle? = null,
+    var moshClient: MoshNativeClient? = null,
+    var moshTelemetry: MoshNativeClient.Telemetry? = null,
+    var workspace: HerdrWorkspace = HerdrWorkspace(),
+    var chatSessions: Map<String, AgentChatSession> = emptyMap(),
+    var gateway: HostGatewayState = HostGatewayState(),
+    var multiplexerKind: String? = null,
+    var multiplexerLabel: String? = null,
+    val emulators: ConcurrentHashMap<String, VtEmulator> = ConcurrentHashMap(),
+    val attachedChannels: ConcurrentHashMap<String, Long> = ConcurrentHashMap(),
+    val attachJobs: ConcurrentHashMap<String, Job> = ConcurrentHashMap(),
+    var eventsJob: Job? = null,
+    var moshTelemetryJob: Job? = null,
+    var reconnectJob: Job? = null,
+    var connectJob: Job? = null,
+    val startedAtMs: Long = System.currentTimeMillis(),
+    var lastActivityMs: Long = System.currentTimeMillis(),
+    var rttMs: Int? = null,
+    var userDisconnected: Boolean = false,
+) {
+    fun disconnectTransportOnly() {
+        reconnectJob?.cancel(); reconnectJob = null
+        moshTelemetryJob?.cancel(); moshTelemetryJob = null
+        runCatching { moshClient?.close() }; moshClient = null
+        eventsJob?.cancel(); eventsJob = null
+        attachJobs.values.forEach { it.cancel() }; attachJobs.clear()
+        attachedChannels.clear()
+        runCatching { herdrProtocol?.close() }; herdrProtocol = null; herdrClient = null
+        runCatching { herdrStreamHandle?.close() }; herdrStreamHandle = null
+        runCatching { directShellHandle?.close() }; directShellHandle = null
+        runCatching { sshConnection?.close() }; sshConnection = null
+    }
+
+    fun closeCompletely() {
+        userDisconnected = true
+        connectJob?.cancel(); connectJob = null
+        disconnectTransportOnly()
+        emulators.values.forEach { runCatching { it.close() } }
+        emulators.clear()
+    }
+}
 
 class AppController(application: Application) : AndroidViewModel(application) {
 
@@ -172,32 +266,18 @@ class AppController(application: Application) : AndroidViewModel(application) {
     private val _ui = MutableStateFlow(HcUiState())
     val ui: StateFlow<HcUiState> = _ui.asStateFlow()
 
-    private val emulators = ConcurrentHashMap<String, VtEmulator>()
-    private val attachedChannels = ConcurrentHashMap<String, Long>()
-    private val attachJobs = ConcurrentHashMap<String, Job>()
-
-    private var sshConnection: SshConnection? = null
-    private var herdrProtocol: HerdrProtocol? = null
-    private var herdrClient: HerdrClient? = null
-    private var herdrStreamHandle: SshConnection.StreamHandle? = null
-    private var directShellHandle: SshConnection.StreamHandle? = null
-    private var moshClient: MoshNativeClient? = null
-    private var moshTelemetryJob: Job? = null
-    private var activeHostProfile: HostProfile? = null
-    private var eventsJob: Job? = null
+    private val sessions = ConcurrentHashMap<String, LiveSessionRuntime>()
+    private val sessionOrder = CopyOnWriteArrayList<String>()
+    private val fallbackEmulators = ConcurrentHashMap<String, VtEmulator>()
     private var lanScanJob: Job? = null
-    private var reconnectJob: Job? = null
+    private val localIdCounter = AtomicInteger(100)
 
     private val roamingMonitor = NetworkRoamingMonitor(application) { summary ->
         handleNetworkTransition(summary)
     }
 
-    private var demoSeed: DemoWorkspaceEngine.DemoSeed = DemoWorkspaceEngine.createSeed()
-    private val localIdCounter = java.util.concurrent.atomic.AtomicInteger(100)
-
     init {
-        loadVault()
-        loadDemoWorkspace()
+        val vault = loadVaultClean()
         refreshWhisperState()
         roamingMonitor.start()
 
@@ -205,12 +285,18 @@ class AppController(application: Application) : AndroidViewModel(application) {
             approveOrDenyAgent(address, approve)
         }
 
-        // Enforce biometric lock on startup if enabled
+        // Route first-launch users to real Setup Guide (Onboarding), returning users straight to real Home
         viewModelScope.launch {
+            val initialSettings = settingsRepo.settingsFlow.first()
+            val shouldOnboard = !initialSettings.hasCompletedOnboarding && vault.hosts.isEmpty()
+            _ui.update { cur ->
+                cur.copy(
+                    destination = if (shouldOnboard) AppDestination.ONBOARDING else AppDestination.HOME,
+                    observeOnly = initialSettings.observeOnlyByDefault,
+                    isAppLocked = initialSettings.biometricLockEnabled,
+                )
+            }
             settings.collect { s ->
-                if (s.biometricLockEnabled && _ui.value.terminalRevision <= 1L && !_ui.value.isAppLocked) {
-                    _ui.update { it.copy(isAppLocked = true) }
-                }
                 if (s.whisperModelPath.isNotBlank() && whisperEngine.loadedModelPath != s.whisperModelPath) {
                     val f = File(s.whisperModelPath)
                     if (f.exists()) {
@@ -226,68 +312,16 @@ class AppController(application: Application) : AndroidViewModel(application) {
         _ui.update { it.copy(isAppLocked = false) }
     }
 
-    private fun handleNetworkTransition(summary: String) {
-        val mosh = moshClient
-        if (mosh != null) {
-            // True Mosh SSP seamless roaming: rebind UDP socket immediately with zero session drop!
-            mosh.notifyNetworkChanged()
-            toast("Mosh roamed seamlessly ($summary)")
-            return
-        }
-        // Auto-reconnect SSH / Herdr / ET / tmux after brief debounce when link changes
-        val host = activeHostProfile ?: return
-        if (host.transport == TransportMode.DEMO_LOCAL) return
-        if (summary == "network-lost") return
-        val currentlyBroken = herdrProtocol?.connected?.value == false || sshConnection?.isConnected == false
-        if (currentlyBroken) {
-            reconnectJob?.cancel()
-            reconnectJob = viewModelScope.launch {
-                delay(1200L)
-                toast("Network changed ($summary) — reconnecting ${host.name}…")
-                connectHost(host)
-            }
-        }
-    }
-
-    private fun loadVault() {
+    private fun loadVaultClean(): EncryptedKeyStore.VaultState {
         val vault = keyStore.load()
-        val demoProfile = HostProfile(
-            id = "demo-local",
-            name = "Demo Herdr Workspace",
-            host = "localhost",
-            username = "dev",
-            transport = TransportMode.DEMO_LOCAL,
-        )
-        val hosts = if (vault.hosts.any { it.transport == TransportMode.DEMO_LOCAL }) {
-            vault.hosts
-        } else {
-            listOf(
-                demoProfile,
-                HostProfile(
-                    id = "sample-prod-gpu",
-                    name = "prod-gpu",
-                    host = "10.0.0.42",
-                    port = 22,
-                    username = "dev",
-                    transport = TransportMode.HERDR_CORE,
-                ),
-                HostProfile(
-                    id = "sample-mac-studio",
-                    name = "mac-studio",
-                    host = "100.64.0.14",
-                    port = 22,
-                    username = "dev",
-                    transport = TransportMode.MOSH,
-                ),
-            ) + vault.hosts
-        }
         _ui.update {
             it.copy(
-                hosts = hosts,
+                hosts = vault.hosts,
                 sshKeys = vault.keys,
                 knownHosts = vault.knownHosts,
             )
         }
+        return vault
     }
 
     private fun persistVault() {
@@ -301,84 +335,270 @@ class AppController(application: Application) : AndroidViewModel(application) {
         )
     }
 
-    fun loadDemoWorkspace(openWorkspaceImmediately: Boolean = false) {
-        disconnectTransportOnly()
-        activeHostProfile = null
-        demoSeed = DemoWorkspaceEngine.createSeed()
-        emulators.values.forEach { it.close() }
-        emulators.clear()
-        emulators.putAll(demoSeed.emulators)
-        val diffs = DiffParser.parseUnifiedDiff(demoSeed.sampleDiff)
-        val rootPath = "/srv/work/hc-android"
-        _ui.update {
-            it.copy(
-                connectionStatus = ConnectionStatus.Demo,
-                moshTelemetry = null,
-                workspace = demoSeed.workspace,
-                chatSessions = demoSeed.chatSessions,
-                agentUsages = demoSeed.sampleUsages,
-                commandHistory = demoSeed.sampleHistory,
-                archivedInboxAddresses = emptySet(),
-                gateway = it.gateway.copy(
-                    diffFiles = diffs,
-                    stagedDiffPaths = emptySet(),
-                    discardedDiffPaths = emptySet(),
-                    currentPath = rootPath,
-                    files = demoSeed.sampleFiles[rootPath].orEmpty(),
-                    previewFilePath = null,
-                    previewFileContent = null,
-                ),
-                terminalRevision = it.terminalRevision + 1,
-                destination = if (openWorkspaceImmediately) AppDestination.WORKSPACE else AppDestination.HOME,
-            )
+    private fun activeRuntime(): LiveSessionRuntime? =
+        _ui.value.activeSessionKey?.let { sessions[it] }
+
+    private fun handleNetworkTransition(summary: String) {
+        if (summary == "network-lost") return
+        var moshRoamed = 0
+        sessions.values.forEach { rt ->
+            val mosh = rt.moshClient
+            if (mosh != null) {
+                mosh.notifyNetworkChanged()
+                moshRoamed++
+            } else if (!rt.userDisconnected && settings.value.autoReconnectEnabled) {
+                val broken = rt.herdrProtocol?.connected?.value == false || rt.sshConnection?.isConnected == false
+                if (broken && rt.connectionState !is SessionConnectionState.Connecting) {
+                    scheduleReconnect(rt, "Network changed ($summary)")
+                }
+            }
         }
-        pushHomeWidgetUpdate()
+        if (moshRoamed > 0) {
+            toast("Mosh roamed seamlessly ($summary)")
+        }
     }
 
-    fun emulatorFor(address: String): VtEmulator =
-        emulators.computeIfAbsent(address) {
-            VtEmulator(cols = 80, rows = 28).apply {
-                callbacks = VtEmulator.Callbacks(
-                    onHerdrStatus = { state, app ->
-                        _ui.update { cur ->
-                            val existing = cur.workspace.terminals[address]
-                            val updated = (existing ?: TerminalRecord(address, "live")).copy(
-                                statusWord = state,
-                                agentApp = app ?: existing?.agentApp,
-                                statusMs = System.currentTimeMillis(),
-                            )
-                            cur.copy(
-                                workspace = cur.workspace.copy(
-                                    terminals = cur.workspace.terminals + (address to updated)
-                                )
-                            )
-                        }
-                        pushHomeWidgetUpdate()
+    // ---- Onboarding Flow ---------------------------------------------------
+
+    fun completeOnboarding(connectImmediatelyHost: HostProfile? = null) {
+        updateSettings { it.copy(hasCompletedOnboarding = true) }
+        if (connectImmediatelyHost != null) {
+            connectHost(connectImmediatelyHost)
+        } else {
+            _ui.update { it.copy(destination = AppDestination.HOME) }
+        }
+    }
+
+    fun openOnboardingGuide() {
+        _ui.update { it.copy(destination = AppDestination.ONBOARDING) }
+    }
+
+    // ---- Multi-Session Management ------------------------------------------
+
+    fun emulatorFor(address: String): VtEmulator {
+        val rt = activeRuntime()
+        val map = rt?.emulators ?: fallbackEmulators
+        return map.computeIfAbsent(address) { createEmulator(rt?.sessionKey, address) }
+    }
+
+    fun emulatorForSession(sessionKey: String, address: String): VtEmulator {
+        val rt = sessions[sessionKey]
+        val map = rt?.emulators ?: fallbackEmulators
+        return map.computeIfAbsent(address) { createEmulator(sessionKey, address) }
+    }
+
+    private fun createEmulator(sessionKey: String?, address: String): VtEmulator {
+        return VtEmulator(cols = 80, rows = 28).apply {
+            callbacks = VtEmulator.Callbacks(
+                onHerdrStatus = { state, app ->
+                    val rt = sessionKey?.let { sessions[it] } ?: activeRuntime() ?: return@Callbacks
+                    val existing = rt.workspace.terminals[address]
+                    val updated = (existing ?: TerminalRecord(address, "live")).copy(
+                        statusWord = state,
+                        agentApp = app ?: existing?.agentApp,
+                        statusMs = System.currentTimeMillis(),
+                    )
+                    rt.workspace = rt.workspace.copy(
+                        terminals = rt.workspace.terminals + (address to updated)
+                    )
+                    rt.lastActivityMs = System.currentTimeMillis()
+                    syncUiFromSessions()
+                    pushHomeWidgetUpdate()
+                }
+            )
+        }
+    }
+
+    fun resumeSession(sessionKey: String) {
+        val rt = sessions[sessionKey] ?: return
+        _ui.update {
+            it.copy(
+                activeSessionKey = sessionKey,
+                destination = AppDestination.WORKSPACE,
+                showSessionDetailsSheet = false,
+            )
+        }
+        syncUiFromSessions()
+        rt.workspace.focusedTerminalAddress()?.let { ensureAttached(rt, it) }
+    }
+
+    fun reconnectSession(sessionKey: String? = _ui.value.activeSessionKey) {
+        val rt = sessionKey?.let { sessions[it] } ?: return
+        rt.reconnectJob?.cancel()
+        rt.userDisconnected = false
+        launchSessionConnect(rt, passwordOverride = null, passphraseOverride = null)
+    }
+
+    fun closeSession(sessionKey: String) {
+        val rt = sessions.remove(sessionKey) ?: return
+        sessionOrder.remove(sessionKey)
+        rt.closeCompletely()
+        val nextActiveKey = if (_ui.value.activeSessionKey == sessionKey) {
+            sessionOrder.firstOrNull()
+        } else {
+            _ui.value.activeSessionKey
+        }
+        _ui.update { cur ->
+            val goHome = cur.destination == AppDestination.WORKSPACE && nextActiveKey == null
+            cur.copy(
+                activeSessionKey = nextActiveKey,
+                destination = if (goHome) AppDestination.HOME else cur.destination,
+                showSessionDetailsSheet = false,
+            )
+        }
+        syncUiFromSessions()
+        pushHomeWidgetUpdate()
+        toast("Closed session ${rt.host.displayName}")
+    }
+
+    fun closeAllSessions() {
+        val keys = sessionOrder.toList()
+        keys.forEach { key -> sessions.remove(key)?.closeCompletely() }
+        sessionOrder.clear()
+        _ui.update { cur ->
+            cur.copy(
+                activeSessionKey = null,
+                destination = if (cur.destination == AppDestination.WORKSPACE) AppDestination.HOME else cur.destination,
+                homeReorderMode = false,
+                showSessionDetailsSheet = false,
+            )
+        }
+        syncUiFromSessions()
+        pushHomeWidgetUpdate()
+        if (keys.isNotEmpty()) toast("Closed ${keys.size} sessions")
+    }
+
+    fun reorderSession(sessionKey: String, delta: Int) {
+        val idx = sessionOrder.indexOf(sessionKey)
+        if (idx < 0) return
+        val target = (idx + delta).coerceIn(0, sessionOrder.lastIndex)
+        if (target == idx) return
+        val item = sessionOrder.removeAt(idx)
+        sessionOrder.add(target, item)
+        syncUiFromSessions()
+    }
+
+    fun setHomeReorderMode(enabled: Boolean) = _ui.update { it.copy(homeReorderMode = enabled) }
+    fun setHomeSearchQuery(query: String) = _ui.update { it.copy(homeSearchQuery = query) }
+    fun setHomeHostFilter(hostId: String?) = _ui.update { it.copy(homeHostFilterId = hostId) }
+
+    // ---- Real SSH / Mosh / Herdr Core / tmux / ET Connection ---------------
+
+    fun connectHost(host: HostProfile, forceNewSession: Boolean = false) {
+        // Reuse an existing session for the same host unless user explicitly asks for a new session
+        if (!forceNewSession) {
+            val existing = sessionOrder.firstOrNull { key -> sessions[key]?.host?.id == host.id }
+            if (existing != null) {
+                val rt = sessions[existing]
+                if (rt != null) {
+                    rt.host = host
+                    resumeSession(existing)
+                    if (rt.connectionState is SessionConnectionState.Disconnected) {
+                        reconnectSession(existing)
                     }
-                )
+                    return
+                }
             }
         }
 
-    // ---- Connection & Multi-Transport (including True Mosh UDP SSP!) -------
+        val sessionKey = "${host.id}-${UUID.randomUUID().toString().take(6)}"
+        val rt = LiveSessionRuntime(
+            sessionKey = sessionKey,
+            host = host,
+            resolvedTransport = host.transport,
+            connectionState = SessionConnectionState.Connecting("Connecting to ${host.displayName}…"),
+        )
+        sessions[sessionKey] = rt
+        sessionOrder.add(0, sessionKey)
 
-    fun connectHost(host: HostProfile) {
-        if (host.transport == TransportMode.DEMO_LOCAL) {
-            loadDemoWorkspace(openWorkspaceImmediately = true)
-            toast("Switched to Demo Herdr Workspace")
-            return
+        _ui.update {
+            it.copy(
+                activeSessionKey = sessionKey,
+                destination = AppDestination.WORKSPACE,
+                viewportMode = ViewportMode.TERMINAL,
+                showConnectChooserSheet = false,
+                showSessionDetailsSheet = false,
+            )
         }
-        viewModelScope.launch {
-            disconnectTransportOnly()
-            activeHostProfile = host
-            _ui.update {
-                it.copy(
-                    connectionStatus = ConnectionStatus.Connecting(host.name, "Connecting via ${host.transport.displayName}…"),
-                    moshTelemetry = null,
-                    destination = AppDestination.WORKSPACE,
-                )
+        syncUiFromSessions()
+        launchSessionConnect(rt, passwordOverride = null, passphraseOverride = null)
+    }
+
+    private fun launchSessionConnect(
+        rt: LiveSessionRuntime,
+        passwordOverride: String?,
+        passphraseOverride: String?,
+    ) {
+        rt.connectJob?.cancel()
+        rt.connectJob = viewModelScope.launch {
+            rt.disconnectTransportOnly()
+            rt.userDisconnected = false
+            val host = rt.host
+            rt.connectionState = SessionConnectionState.Connecting("Connecting via ${host.transport.displayName}…")
+            syncUiFromSessions()
+
+            // If Password auth has no stored password, prompt inline before attempting SSH
+            var effectivePassword = passwordOverride ?: host.password.ifEmpty { null }
+            if (host.authMethod == AuthMethod.PASSWORD && effectivePassword == null) {
+                rt.connectionState = SessionConnectionState.Authenticating("Password required for ${host.username}@${host.host}")
+                syncUiFromSessions()
+                val deferred = CompletableDeferred<Pair<String?, Boolean>>()
+                _ui.update {
+                    it.copy(
+                        pendingAuthPrompt = AuthPromptRequest.Password(
+                            sessionKey = rt.sessionKey,
+                            hostName = host.displayName,
+                            username = host.username,
+                            onSubmit = { pwd, save -> deferred.complete(pwd to save) },
+                        )
+                    )
+                }
+                val (enteredPwd, savePwd) = deferred.await()
+                _ui.update { it.copy(pendingAuthPrompt = null) }
+                if (enteredPwd.isNullOrEmpty()) {
+                    rt.connectionState = SessionConnectionState.Disconnected("Authentication cancelled")
+                    syncUiFromSessions()
+                    return@launch
+                }
+                effectivePassword = enteredPwd
+                if (savePwd) {
+                    val updated = host.copy(password = enteredPwd)
+                    rt.host = updated
+                    saveHost(updated, showToast = false)
+                }
             }
+
+            // If SSH key has passphrase, prompt inline
+            val key = host.keyId?.let { id -> _ui.value.sshKeys.firstOrNull { it.id == id } }
+            var effectivePassphrase = passphraseOverride
+            if (host.authMethod == AuthMethod.SSH_KEY && key?.hasPassphrase == true && effectivePassphrase == null) {
+                rt.connectionState = SessionConnectionState.Authenticating("Passphrase required for ${key.name}")
+                syncUiFromSessions()
+                val deferred = CompletableDeferred<String?>()
+                _ui.update {
+                    it.copy(
+                        pendingAuthPrompt = AuthPromptRequest.KeyPassphrase(
+                            sessionKey = rt.sessionKey,
+                            hostName = host.displayName,
+                            keyName = key.name,
+                            onSubmit = { deferred.complete(it) },
+                        )
+                    )
+                }
+                effectivePassphrase = deferred.await()
+                _ui.update { it.copy(pendingAuthPrompt = null) }
+                if (effectivePassphrase == null) {
+                    rt.connectionState = SessionConnectionState.Disconnected("Passphrase cancelled")
+                    syncUiFromSessions()
+                    return@launch
+                }
+            }
+
+            rt.connectionState = SessionConnectionState.Connecting("Handshaking SSH (${host.host}:${host.port})…")
+            syncUiFromSessions()
+
             try {
-                val key = host.keyId?.let { id -> _ui.value.sshKeys.firstOrNull { it.id == id } }
+                val startMs = System.currentTimeMillis()
                 val jumpHost = host.jumpHostId?.let { id -> _ui.value.hosts.firstOrNull { it.id == id } }
                 val jumpKey = jumpHost?.keyId?.let { id -> _ui.value.sshKeys.firstOrNull { it.id == id } }
                 val pinMap = _ui.value.knownHosts.associateBy { it.hostPort }
@@ -386,9 +606,38 @@ class AppController(application: Application) : AndroidViewModel(application) {
                 val conn = SshConnector.connect(
                     host = host,
                     key = key,
+                    passphrase = effectivePassphrase,
+                    passwordOverride = effectivePassword,
                     jumpHost = jumpHost,
                     jumpKey = jumpKey,
                     knownPins = pinMap,
+                    onHostKeyVerify = { hostPort, algo, newFp, existingPin ->
+                        if (existingPin == null) {
+                            // First connection TOFU: pin cleanly
+                            SshConnector.HostKeyPromptResult(accepted = true, pin = true)
+                        } else {
+                            // Host key CHANGED — suspend and ask user explicitly (fail-closed MITM protection!)
+                            val decision = CompletableDeferred<SshConnector.HostKeyPromptResult>()
+                            _ui.update {
+                                it.copy(
+                                    pendingAuthPrompt = AuthPromptRequest.HostKeyVerification(
+                                        sessionKey = rt.sessionKey,
+                                        hostName = host.displayName,
+                                        hostPort = hostPort,
+                                        algorithm = algo,
+                                        newFingerprintSha256 = newFp,
+                                        existingPin = existingPin,
+                                        onDecision = { acc, pin ->
+                                            decision.complete(SshConnector.HostKeyPromptResult(acc, pin))
+                                        },
+                                    )
+                                )
+                            }
+                            val res = runBlocking { decision.await() }
+                            _ui.update { it.copy(pendingAuthPrompt = null) }
+                            res
+                        }
+                    },
                     onHostKeyPinned = { pin ->
                         _ui.update { cur ->
                             val nextPins = cur.knownHosts.filterNot { it.hostPort == pin.hostPort } + pin
@@ -396,59 +645,88 @@ class AppController(application: Application) : AndroidViewModel(application) {
                         }
                         persistVault()
                     },
+                    onKeyboardInteractive = { promptText ->
+                        val ans = CompletableDeferred<String?>()
+                        _ui.update {
+                            it.copy(
+                                pendingAuthPrompt = AuthPromptRequest.KeyboardInteractive(
+                                    sessionKey = rt.sessionKey,
+                                    hostName = host.displayName,
+                                    prompt = promptText,
+                                    onSubmit = { ans.complete(it) },
+                                )
+                            )
+                        }
+                        val entered = runBlocking { ans.await() }
+                        _ui.update { it.copy(pendingAuthPrompt = null) }
+                        entered
+                    },
                 )
-                sshConnection = conn
+                rt.sshConnection = conn
+                rt.rttMs = (System.currentTimeMillis() - startMs).toInt().coerceAtLeast(1)
 
-                when (host.transport) {
-                    TransportMode.HERDR_CORE -> attachHerdrCore(conn, host)
-                    TransportMode.TMUX -> {
-                        val safeSession = SshConnection.shellEscape(host.tmuxSession.ifBlank { "main" })
-                        val tmuxCmd = "tmux new-session -A -s $safeSession"
-                        attachDirectShell(conn, host, tmuxCmd, "SSH + tmux")
+                val chosenTransport = if (host.transport == TransportMode.AUTO) {
+                    rt.connectionState = SessionConnectionState.Connecting("Detecting Herdr / Mosh / tmux…")
+                    syncUiFromSessions()
+                    val caps = runCatching { conn.probeCapabilities() }.getOrDefault(dev.herdr.core.transport.HostCapabilities())
+                    when {
+                        caps.hasHerdr -> TransportMode.HERDR_CORE
+                        caps.hasMosh -> TransportMode.MOSH
+                        caps.hasTmux && host.tmuxSession.isNotBlank() -> TransportMode.TMUX
+                        else -> TransportMode.SSH_SHELL
                     }
-                    TransportMode.MOSH -> attachMoshSsp(conn, host)
+                } else {
+                    host.transport
+                }
+                rt.resolvedTransport = chosenTransport
+
+                when (chosenTransport) {
+                    TransportMode.HERDR_CORE -> attachHerdrCore(rt, conn, host)
+                    TransportMode.MOSH -> attachMoshSsp(rt, conn, host)
+                    TransportMode.TMUX -> {
+                        val sessName = host.tmuxSession.ifBlank { "main" }
+                        val safeSession = SshConnection.shellEscape(sessName)
+                        rt.multiplexerKind = "tmux"
+                        rt.multiplexerLabel = sessName
+                        attachDirectShell(rt, conn, host, "tmux new-session -A -s $safeSession", "SSH + tmux ($sessName)")
+                    }
                     TransportMode.ETERNAL_TERMINAL -> {
                         val hasEt = conn.checkEternalTerminal()
-                        val detail = if (hasEt) "Eternal Terminal · auto-reconnect active" else "SSH shell (etterminal missing)"
-                        attachDirectShell(conn, host, null, detail)
+                        val detail = if (hasEt) "Eternal Terminal · auto-reconnect" else "SSH PTY (etterminal not found)"
+                        attachDirectShell(rt, conn, host, null, detail)
                     }
-                    TransportMode.SSH_SHELL -> attachDirectShell(conn, host, null, "SSH PTY")
-                    TransportMode.DEMO_LOCAL -> loadDemoWorkspace()
+                    TransportMode.SSH_SHELL, TransportMode.AUTO -> {
+                        attachDirectShell(rt, conn, host, null, "SSH PTY")
+                    }
                 }
-                updateHostLastConnected(host.id)
-                refreshDiff()
-                refreshFiles("~")
+
+                updateHostLastConnected(host.id, markPaired = chosenTransport == TransportMode.HERDR_CORE)
+                refreshDiffFor(rt)
+                refreshFilesFor(rt, "~")
+                refreshServersFor(rt)
                 pushHomeWidgetUpdate()
             } catch (t: Throwable) {
-                disconnectTransportOnly()
-                _ui.update {
-                    it.copy(
-                        connectionStatus = ConnectionStatus.Error(host.name, t.message ?: t.javaClass.simpleName),
-                        toastMessage = "Connection failed: ${t.message}",
-                    )
-                }
+                rt.disconnectTransportOnly()
+                val msg = t.message ?: t.javaClass.simpleName
+                rt.connectionState = SessionConnectionState.Disconnected(msg)
+                syncUiFromSessions()
+                toast("Connection failed: $msg")
             }
         }
     }
 
-    /**
-     * Official `mobile-shell/mosh` + OpenSSL (`EVP_aes_128_ocb`) SSP connection:
-     * 1. Bootstraps `mosh-server` over SSH to get UDP port & 22-char AES-128 key.
-     * 2. Starts native `libhc_mosh.so` (`MoshNativeClient`) with official anti-replay,
-     *    port-hopping, MTU 1280 fragmentation, and local echo prediction.
-     * 3. Streams terminal ANSI frames straight into `libghostty.so` (`VtEmulator`).
-     */
-    private suspend fun attachMoshSsp(conn: SshConnection, host: HostProfile) {
+    private suspend fun attachMoshSsp(rt: LiveSessionRuntime, conn: SshConnection, host: HostProfile) {
+        rt.connectionState = SessionConnectionState.Connecting("Starting mosh-server over SSH…")
+        syncUiFromSessions()
         val bootstrap = conn.bootstrapMosh()
         if (bootstrap == null) {
-            toast("mosh-server not installed on ${host.host}; falling back to SSH shell")
-            attachDirectShell(conn, host, null, "SSH fallback (mosh-server not found)")
+            toast("mosh-server not found on ${host.host}; falling back to SSH shell")
+            rt.resolvedTransport = TransportMode.SSH_SHELL
+            attachDirectShell(rt, conn, host, null, "SSH fallback (mosh-server not found)")
             return
         }
         val addr = "mosh-0"
-        emulators.values.forEach { it.close() }
-        emulators.clear()
-        val emu = emulatorFor(addr)
+        val emu = emulatorForSession(rt.sessionKey, addr)
 
         val client = MoshNativeClient(
             host = bootstrap.host,
@@ -458,25 +736,26 @@ class AppController(application: Application) : AndroidViewModel(application) {
             initialRows = emu.rows,
             onHostBytes = { bytes ->
                 emu.feed(bytes)
+                rt.lastActivityMs = System.currentTimeMillis()
                 bumpTerminalRevision()
             },
         )
         if (!client.start()) {
-            toast("Native libhc_mosh.so unavailable on this ABI; falling back to SSH shell")
-            attachDirectShell(conn, host, null, "SSH fallback (native mosh unavailable)")
+            toast("Native Mosh engine unavailable on this ABI; falling back to SSH shell")
+            rt.resolvedTransport = TransportMode.SSH_SHELL
+            attachDirectShell(rt, conn, host, null, "SSH fallback")
             return
         }
-        moshClient = client
-
+        rt.moshClient = client
         val term = TerminalRecord(
             address = addr,
             state = "live",
-            title = "${host.name} · Mosh (OpenSSL)",
+            title = "${host.displayName} · Mosh",
             command = "mosh-server :${bootstrap.port}",
         )
         val space = SpaceState(
             id = "sp-mosh",
-            name = host.name,
+            name = host.displayName,
             folder = "~",
             tabs = listOf(
                 TabState(
@@ -488,29 +767,33 @@ class AppController(application: Application) : AndroidViewModel(application) {
             ),
             activeTabId = "tb-mosh",
         )
-        _ui.update {
-            it.copy(
-                connectionStatus = ConnectionStatus.Connected(host, "Official Mosh + OpenSSL UDP :${bootstrap.port}"),
-                workspace = HerdrWorkspace(spaces = listOf(space), activeSpaceId = space.id, terminals = mapOf(addr to term)),
-                terminalRevision = it.terminalRevision + 1,
-            )
-        }
+        rt.workspace = HerdrWorkspace(spaces = listOf(space), activeSpaceId = space.id, terminals = mapOf(addr to term))
+        rt.connectionState = SessionConnectionState.Connected("Mosh UDP :${bootstrap.port}", rt.rttMs)
+        syncUiFromSessions()
 
-        moshTelemetryJob = viewModelScope.launch {
+        rt.moshTelemetryJob = viewModelScope.launch {
             client.telemetry.collect { t ->
-                _ui.update { cur -> cur.copy(moshTelemetry = t) }
+                rt.moshTelemetry = t
+                rt.rttMs = t.srttMs
+                if (_ui.value.activeSessionKey == rt.sessionKey) {
+                    _ui.update { cur -> cur.copy(moshTelemetry = t) }
+                }
             }
         }
     }
 
-    private suspend fun attachHerdrCore(conn: SshConnection, host: HostProfile) {
+    private suspend fun attachHerdrCore(rt: LiveSessionRuntime, conn: SshConnection, host: HostProfile) {
+        rt.connectionState = SessionConnectionState.Connecting("Attaching herdr-core…")
+        syncUiFromSessions()
         val handle = conn.openHerdrCoreChannel(host.herdrSession, host.hcPath)
-        herdrStreamHandle = handle
+        rt.herdrStreamHandle = handle
         val proto = HerdrProtocol(handle.input, handle.output)
         val hello = withContext(Dispatchers.IO) { proto.connectAndHandshake() }
-        herdrProtocol = proto
+        rt.herdrProtocol = proto
         val client = HerdrClient(proto)
-        herdrClient = client
+        rt.herdrClient = client
+        rt.multiplexerKind = "herdr"
+        rt.multiplexerLabel = host.herdrSession.ifBlank { "herdr" }
 
         val docRes = runCatching { client.docGet() }.getOrElse { HerdrClient.DocResult(HerdrDocument.Document(), 0L) }
         val machines = runCatching { client.machineList() }.getOrDefault(emptyList())
@@ -518,64 +801,62 @@ class AppController(application: Application) : AndroidViewModel(application) {
         val terminals = eventLines.currentTerminals().ifEmpty {
             client.terminalList().associateBy { it.address }
         }
-
-        val spaces = buildSpacesFromDoc(docRes.document, terminals)
-        val workspace = HerdrWorkspace(
+        val spaces = buildSpacesFromDoc(docRes.document, terminals, rt.workspace)
+        rt.workspace = HerdrWorkspace(
             spaces = spaces,
             activeSpaceId = spaces.firstOrNull()?.id,
             terminals = terminals,
             machines = machines,
             docVersions = mapOf("local" to docRes.version),
         )
-        emulators.values.forEach { it.close() }
-        emulators.clear()
-        _ui.update {
-            it.copy(
-                connectionStatus = ConnectionStatus.Connected(
-                    host = host,
-                    detail = "herdr-core ${hello.version} (gen ${hello.generation})",
-                ),
-                workspace = workspace,
-                terminalRevision = it.terminalRevision + 1,
-            )
-        }
+        rt.connectionState = SessionConnectionState.Connected(
+            detail = "herdr-core ${hello.version} (gen ${hello.generation})",
+            rttMs = rt.rttMs,
+        )
+        syncUiFromSessions()
 
-        workspace.focusedTerminalAddress()?.let { ensureAttached(it) }
+        rt.workspace.focusedTerminalAddress()?.let { ensureAttached(rt, it) }
 
-        eventsJob = viewModelScope.launch(Dispatchers.IO) {
+        rt.eventsJob = viewModelScope.launch(Dispatchers.IO) {
             for (ev in eventCh) {
                 when (ev) {
                     is HerdrProtocol.StreamEvent.Data -> {
                         val delta = eventLines.pushBytes(ev.bytes)
                         if (delta.terminalsChanged) {
+                            val prev = rt.workspace.terminals
                             val updatedTerms = eventLines.currentTerminals()
-                            notifyUrgentAgents(_ui.value.workspace.terminals, updatedTerms)
-                            _ui.update { cur -> cur.copy(workspace = cur.workspace.copy(terminals = updatedTerms)) }
+                            notifyUrgentAgents(prev, updatedTerms)
+                            rt.workspace = rt.workspace.copy(terminals = updatedTerms)
+                            rt.lastActivityMs = System.currentTimeMillis()
+                            syncUiFromSessions()
                             pushHomeWidgetUpdate()
                         }
                         if (delta.docsChanged) {
                             runCatching {
                                 val latest = client.docGet()
-                                val nextSpaces = buildSpacesFromDoc(latest.document, _ui.value.workspace.terminals)
-                                _ui.update { cur ->
-                                    cur.copy(
-                                        workspace = cur.workspace.copy(
-                                            spaces = nextSpaces,
-                                            activeSpaceId = cur.workspace.activeSpaceId?.takeIf { id -> nextSpaces.any { it.id == id } }
-                                                ?: nextSpaces.firstOrNull()?.id,
-                                            docVersions = cur.workspace.docVersions + ("local" to latest.version),
-                                        )
-                                    )
-                                }
+                                val nextSpaces = buildSpacesFromDoc(latest.document, rt.workspace.terminals, rt.workspace)
+                                rt.workspace = rt.workspace.copy(
+                                    spaces = nextSpaces,
+                                    activeSpaceId = rt.workspace.activeSpaceId?.takeIf { id -> nextSpaces.any { it.id == id } }
+                                        ?: nextSpaces.firstOrNull()?.id,
+                                    docVersions = rt.workspace.docVersions + ("local" to latest.version),
+                                )
+                                syncUiFromSessions()
                             }
                         }
                         if (delta.machinesChanged) {
                             runCatching { client.machineList() }.getOrNull()?.let { m ->
-                                _ui.update { cur -> cur.copy(workspace = cur.workspace.copy(machines = m)) }
+                                rt.workspace = rt.workspace.copy(machines = m)
+                                syncUiFromSessions()
                             }
                         }
                     }
-                    is HerdrProtocol.StreamEvent.Lost, is HerdrProtocol.StreamEvent.Closed -> break
+                    is HerdrProtocol.StreamEvent.Lost, is HerdrProtocol.StreamEvent.Closed -> {
+                        if (!rt.userDisconnected) {
+                            scheduleReconnect(rt, "herdr-core stream closed")
+                        }
+                        break
+                    }
                     else -> {}
                 }
             }
@@ -583,6 +864,7 @@ class AppController(application: Application) : AndroidViewModel(application) {
     }
 
     private suspend fun attachDirectShell(
+        rt: LiveSessionRuntime,
         conn: SshConnection,
         host: HostProfile,
         initialCommand: String?,
@@ -590,43 +872,58 @@ class AppController(application: Application) : AndroidViewModel(application) {
     ) {
         val addr = "ssh-0"
         val handle = conn.openInteractiveShell(cols = 80, rows = 28, initialCommand = initialCommand)
-        directShellHandle = handle
-        emulators.values.forEach { it.close() }
-        emulators.clear()
-        val emu = emulatorFor(addr)
-        val term = TerminalRecord(address = addr, state = "live", title = host.name, command = initialCommand ?: "shell")
+        rt.directShellHandle = handle
+        val emu = emulatorForSession(rt.sessionKey, addr)
+        val term = TerminalRecord(address = addr, state = "live", title = host.displayName, command = initialCommand ?: "shell")
         val space = SpaceState(
             id = "sp-ssh",
-            name = host.name,
+            name = host.displayName,
             folder = "~",
             tabs = listOf(
                 TabState(
                     id = "tb-ssh",
-                    name = host.transport.badge,
-                    root = HerdrDocument.LayoutNode.Leaf(HerdrDocument.Pane("p-ssh", addr, name = host.name)),
+                    name = rt.resolvedTransport.badge,
+                    root = HerdrDocument.LayoutNode.Leaf(HerdrDocument.Pane("p-ssh", addr, name = host.displayName)),
                     focusedPaneId = "p-ssh",
                 )
             ),
             activeTabId = "tb-ssh",
         )
-        _ui.update {
-            it.copy(
-                connectionStatus = ConnectionStatus.Connected(host, detail),
-                workspace = HerdrWorkspace(
-                    spaces = listOf(space),
-                    activeSpaceId = space.id,
-                    terminals = mapOf(addr to term),
-                ),
-                terminalRevision = it.terminalRevision + 1,
-            )
-        }
-        attachJobs[addr] = viewModelScope.launch(Dispatchers.IO) {
+        rt.workspace = HerdrWorkspace(spaces = listOf(space), activeSpaceId = space.id, terminals = mapOf(addr to term))
+        rt.connectionState = SessionConnectionState.Connected(detail, rt.rttMs)
+        syncUiFromSessions()
+
+        rt.attachJobs[addr] = viewModelScope.launch(Dispatchers.IO) {
             val buf = ByteArray(8192)
             while (true) {
                 val n = runCatching { handle.input.read(buf) }.getOrDefault(-1)
                 if (n <= 0) break
                 emu.feed(buf, 0, n)
+                rt.lastActivityMs = System.currentTimeMillis()
                 bumpTerminalRevision()
+            }
+            if (!rt.userDisconnected) {
+                scheduleReconnect(rt, "SSH shell stream ended")
+            }
+        }
+    }
+
+    private fun scheduleReconnect(rt: LiveSessionRuntime, reason: String) {
+        if (rt.userDisconnected) return
+        if (!settings.value.autoReconnectEnabled) {
+            rt.connectionState = SessionConnectionState.Disconnected(reason)
+            syncUiFromSessions()
+            return
+        }
+        rt.reconnectJob?.cancel()
+        rt.reconnectJob = viewModelScope.launch {
+            for (sec in 5 downTo 1) {
+                rt.connectionState = SessionConnectionState.Reconnecting(attempt = 1, countdownSec = sec, lastError = reason)
+                syncUiFromSessions()
+                delay(1000L)
+            }
+            if (!rt.userDisconnected) {
+                launchSessionConnect(rt, passwordOverride = null, passphraseOverride = null)
             }
         }
     }
@@ -634,8 +931,9 @@ class AppController(application: Application) : AndroidViewModel(application) {
     private fun buildSpacesFromDoc(
         doc: HerdrDocument.Document,
         terminals: Map<String, TerminalRecord>,
+        previous: HerdrWorkspace,
     ): List<SpaceState> {
-        val fromDoc = HerdrWorkspace.fromDocument(doc, null, _ui.value.workspace)
+        val fromDoc = HerdrWorkspace.fromDocument(doc, null, previous)
         if (fromDoc.isNotEmpty()) return fromDoc
         val live = terminals.values.filter { it.isLive }
         if (live.isEmpty()) return emptyList()
@@ -658,20 +956,21 @@ class AppController(application: Application) : AndroidViewModel(application) {
         )
     }
 
-    fun ensureAttached(address: String, cols: Int = 80, rows: Int = 28) {
-        val client = herdrClient ?: return
-        if (attachedChannels.containsKey(address)) return
-        attachJobs[address]?.cancel()
-        attachJobs[address] = viewModelScope.launch(Dispatchers.IO) {
+    private fun ensureAttached(rt: LiveSessionRuntime, address: String, cols: Int = 80, rows: Int = 28) {
+        val client = rt.herdrClient ?: return
+        if (rt.attachedChannels.containsKey(address)) return
+        rt.attachJobs[address]?.cancel()
+        rt.attachJobs[address] = viewModelScope.launch(Dispatchers.IO) {
             runCatching {
                 val observe = _ui.value.observeOnly
                 val attached = client.terminalAttach(address, cols, rows, observe = observe, history = true)
-                attachedChannels[address] = attached.channel
-                val emu = emulatorFor(address)
+                rt.attachedChannels[address] = attached.channel
+                val emu = emulatorForSession(rt.sessionKey, address)
                 for (ev in attached.stream) {
                     when (ev) {
                         is HerdrProtocol.StreamEvent.Data -> {
                             emu.feed(ev.bytes)
+                            rt.lastActivityMs = System.currentTimeMillis()
                             bumpTerminalRevision()
                         }
                         is HerdrProtocol.StreamEvent.Resize -> {
@@ -679,7 +978,7 @@ class AppController(application: Application) : AndroidViewModel(application) {
                             bumpTerminalRevision()
                         }
                         is HerdrProtocol.StreamEvent.Closed, is HerdrProtocol.StreamEvent.Lost -> {
-                            attachedChannels.remove(address)
+                            rt.attachedChannels.remove(address)
                             break
                         }
                         else -> {}
@@ -689,40 +988,105 @@ class AppController(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private fun disconnectTransportOnly() {
-        reconnectJob?.cancel()
-        reconnectJob = null
-        moshTelemetryJob?.cancel()
-        moshTelemetryJob = null
-        runCatching { moshClient?.close() }
-        moshClient = null
-        eventsJob?.cancel()
-        eventsJob = null
-        attachJobs.values.forEach { it.cancel() }
-        attachJobs.clear()
-        attachedChannels.clear()
-        runCatching { herdrProtocol?.close() }
-        herdrProtocol = null
-        herdrClient = null
-        runCatching { herdrStreamHandle?.close() }
-        herdrStreamHandle = null
-        runCatching { directShellHandle?.close() }
-        directShellHandle = null
-        runCatching { sshConnection?.close() }
-        sshConnection = null
+    // ---- Sync UI State from All Active Sessions ----------------------------
+
+    private fun syncUiFromSessions() {
+        val activeKey = _ui.value.activeSessionKey
+        val activeRt = activeKey?.let { sessions[it] }
+
+        val summaries = sessionOrder.mapNotNull { key ->
+            val rt = sessions[key] ?: return@mapNotNull null
+            val focusedAddr = rt.workspace.focusedTerminalAddress()
+            val preview = focusedAddr?.let { addr ->
+                rt.emulators[addr]?.screenLines()?.map { it.trimEnd() }?.filter { it.isNotBlank() }?.takeLast(5)
+            }.orEmpty()
+            val title = focusedAddr?.let { rt.workspace.terminals[it]?.title?.ifBlank { null } }
+                ?: rt.workspace.activeSpace()?.name
+                ?: rt.host.displayName
+            val agents = rt.workspace.sortedAgents()
+            ActiveSessionSummary(
+                sessionKey = rt.sessionKey,
+                hostId = rt.host.id,
+                hostName = rt.host.displayName,
+                hostIcon = rt.host.icon,
+                targetLabel = rt.host.targetLabel,
+                resolvedTransport = rt.resolvedTransport,
+                connectionState = rt.connectionState,
+                terminalTitle = title,
+                multiplexerKind = rt.multiplexerKind,
+                multiplexerLabel = rt.multiplexerLabel,
+                previewLines = preview,
+                activeAgentsCount = agents.count { it.effectiveStatus() != AgentStatus.NONE },
+                blockedAgentsCount = agents.count { it.effectiveStatus() == AgentStatus.BLOCKED },
+                rttMs = rt.rttMs,
+                startedAtMs = rt.startedAtMs,
+                lastActivityMs = rt.lastActivityMs,
+            )
+        }
+
+        // Aggregate real agent inbox entries across all live sessions
+        val allInbox = sessionOrder.flatMap { key ->
+            val rt = sessions[key] ?: return@flatMap emptyList()
+            rt.workspace.sortedAgents().map { rec ->
+                val spaceName = rt.workspace.spaces.firstOrNull { sp ->
+                    sp.tabs.any { tb -> tb.root.allPanes().any { it.terminal == rec.address } }
+                }?.name ?: rt.host.displayName
+                InboxEntry(
+                    id = "${rt.sessionKey}::${rec.address}",
+                    sessionKey = rt.sessionKey,
+                    hostId = rt.host.id,
+                    hostName = rt.host.displayName,
+                    spaceName = spaceName,
+                    terminal = rec,
+                    chatSession = rt.chatSessions[rec.address],
+                )
+            }
+        }
+
+        val allServers = sessionOrder.flatMap { key ->
+            sessions[key]?.gateway?.discoveredServers.orEmpty()
+        }
+
+        val connStatus = if (activeRt == null) {
+            ConnectionStatus.Disconnected
+        } else {
+            when (val st = activeRt.connectionState) {
+                is SessionConnectionState.Idle -> ConnectionStatus.Disconnected
+                is SessionConnectionState.Connecting -> ConnectionStatus.Connecting(activeRt.host.displayName, st.stage)
+                is SessionConnectionState.Authenticating -> ConnectionStatus.Connecting(activeRt.host.displayName, st.reason)
+                is SessionConnectionState.Connected -> ConnectionStatus.Connected(activeRt.host, st.detail)
+                is SessionConnectionState.Reconnecting -> ConnectionStatus.Reconnecting(activeRt.host, st.countdownSec, st.lastError)
+                is SessionConnectionState.Disconnected -> ConnectionStatus.Error(activeRt.host.displayName, st.message)
+            }
+        }
+
+        _ui.update { cur ->
+            cur.copy(
+                activeSessions = summaries,
+                connectionStatus = connStatus,
+                activeSessionState = activeRt?.connectionState ?: SessionConnectionState.Idle,
+                moshTelemetry = activeRt?.moshTelemetry,
+                workspace = activeRt?.workspace ?: HerdrWorkspace(),
+                chatSessions = activeRt?.chatSessions ?: emptyMap(),
+                inboxEntries = allInbox,
+                gateway = (activeRt?.gateway ?: HostGatewayState()).copy(discoveredServers = allServers),
+                terminalRevision = cur.terminalRevision + 1,
+            )
+        }
     }
 
     // ---- Terminal Input & Resize -------------------------------------------
 
     fun sendTerminalBytes(bytes: ByteArray, address: String? = _ui.value.workspace.focusedTerminalAddress()) {
         if (bytes.isEmpty() || address == null) return
-        moshClient?.let { mosh ->
+        val rt = activeRuntime() ?: return
+        rt.moshClient?.let { mosh ->
             mosh.sendKeystrokes(bytes)
             return
         }
-        val client = herdrClient
+        val client = rt.herdrClient
         if (client != null) {
-            val ch = attachedChannels[address]
+            val ch = rt.attachedChannels[address]
             viewModelScope.launch(Dispatchers.IO) {
                 if (ch != null && !_ui.value.observeOnly) {
                     runCatching { client.sendInput(ch, bytes) }
@@ -732,7 +1096,7 @@ class AppController(application: Application) : AndroidViewModel(application) {
             }
             return
         }
-        val shell = directShellHandle
+        val shell = rt.directShellHandle
         if (shell != null) {
             viewModelScope.launch(Dispatchers.IO) {
                 runCatching {
@@ -740,12 +1104,7 @@ class AppController(application: Application) : AndroidViewModel(application) {
                     shell.output.flush()
                 }
             }
-            return
         }
-        val emu = emulatorFor(address)
-        val newStatus = DemoWorkspaceEngine.handleDemoInput(address, bytes.decodeToString(), emu)
-        if (newStatus != null) updateDemoAgentStatus(address, newStatus)
-        bumpTerminalRevision()
     }
 
     fun sendTerminalText(text: String, address: String? = _ui.value.workspace.focusedTerminalAddress()) {
@@ -760,29 +1119,31 @@ class AppController(application: Application) : AndroidViewModel(application) {
     }
 
     fun onTerminalGridResized(address: String, cols: Int, rows: Int) {
-        val emu = emulatorFor(address)
+        val rt = activeRuntime() ?: return
+        val emu = emulatorForSession(rt.sessionKey, address)
         emu.resize(cols, rows)
-        moshClient?.sendResize(cols, rows)
-        val client = herdrClient
-        val ch = attachedChannels[address]
+        rt.moshClient?.sendResize(cols, rows)
+        val client = rt.herdrClient
+        val ch = rt.attachedChannels[address]
         if (client != null && ch != null && !_ui.value.observeOnly) {
             viewModelScope.launch(Dispatchers.IO) {
                 runCatching { client.sendResize(ch, cols, rows) }
             }
         } else {
-            directShellHandle?.resize?.invoke(cols, rows)
+            rt.directShellHandle?.resize?.invoke(cols, rows)
         }
     }
 
     fun toggleObserveOnly() {
         val next = !_ui.value.observeOnly
         _ui.update { it.copy(observeOnly = next, toastMessage = if (next) "Observe-only mode" else "Interactive control active") }
-        val addr = _ui.value.workspace.focusedTerminalAddress() ?: return
-        val client = herdrClient ?: return
-        attachedChannels.remove(addr)?.let { ch ->
+        val rt = activeRuntime() ?: return
+        val addr = rt.workspace.focusedTerminalAddress() ?: return
+        val client = rt.herdrClient ?: return
+        rt.attachedChannels.remove(addr)?.let { ch ->
             viewModelScope.launch(Dispatchers.IO) { runCatching { client.closeStream(ch) } }
         }
-        ensureAttached(addr)
+        ensureAttached(rt, addr)
     }
 
     fun toggleTouchMouse() = _ui.update {
@@ -792,52 +1153,108 @@ class AppController(application: Application) : AndroidViewModel(application) {
     fun toggleRightClickArmed() = _ui.update { it.copy(rightClickArmed = !it.rightClickArmed) }
     fun consumeRightClickArmed() { if (_ui.value.rightClickArmed) _ui.update { it.copy(rightClickArmed = false) } }
 
-    // ---- Home, Inbox & Workspace Navigation --------------------------------
+    // ---- Navigation & Workspace Controls -----------------------------------
 
-    fun minimizeToHome() = _ui.update { it.copy(destination = AppDestination.HOME, showZenRing = false) }
+    fun minimizeToHome() {
+        _ui.update { it.copy(destination = AppDestination.HOME, showZenRing = false, showSessionDetailsSheet = false) }
+        syncUiFromSessions()
+    }
+
     fun setHomePage(index: Int) = _ui.update { it.copy(homePageIndex = index.coerceIn(0, 1)) }
     fun setInboxTab(index: Int) = _ui.update { it.copy(inboxTabIndex = index.coerceIn(0, 1)) }
+
+    fun openConnectForm(editingHost: HostProfile? = null, returnTo: AppDestination = _ui.value.destination) {
+        _ui.update {
+            it.copy(
+                editingHost = editingHost,
+                backStackDestination = if (returnTo == AppDestination.CONNECT) AppDestination.HOME else returnTo,
+                destination = AppDestination.CONNECT,
+                showConnectChooserSheet = false,
+            )
+        }
+    }
+
+    fun openHostPair(returnTo: AppDestination = _ui.value.destination) {
+        _ui.update {
+            it.copy(
+                backStackDestination = if (returnTo == AppDestination.HOST_PAIR) AppDestination.HOME else returnTo,
+                destination = AppDestination.HOST_PAIR,
+                showConnectChooserSheet = false,
+            )
+        }
+    }
+
+    fun openInboxDetail(entryId: String) {
+        _ui.update {
+            it.copy(
+                selectedInboxEntryId = entryId,
+                backStackDestination = it.destination,
+                destination = AppDestination.INBOX_DETAIL,
+            )
+        }
+    }
+
+    fun openInboxEntryInTerminal(entry: InboxEntry, chatMode: Boolean = false) {
+        val rt = sessions[entry.sessionKey] ?: return
+        rt.workspace = rt.workspace.focusTerminal(entry.address)
+        _ui.update { cur ->
+            val mode = if (chatMode) ViewportMode.CHAT else ViewportMode.TERMINAL
+            cur.copy(
+                activeSessionKey = entry.sessionKey,
+                destination = AppDestination.WORKSPACE,
+                viewportMode = mode,
+                paneViewportModes = cur.paneViewportModes + (entry.address to mode),
+            )
+        }
+        syncUiFromSessions()
+        ensureAttached(rt, entry.address)
+        markTerminalSeen(entry.address)
+        if (chatMode) syncRemoteChatJsonl(entry.address)
+    }
+
     fun archiveInboxAgent(address: String) = _ui.update {
         it.copy(archivedInboxAddresses = it.archivedInboxAddresses + address, toastMessage = "Archived $address")
     }
+
     fun restoreArchivedInbox() = _ui.update {
         it.copy(archivedInboxAddresses = emptySet(), toastMessage = "Restored archived items")
     }
 
-    fun replyToAgent(address: String, reply: String) {
+    fun replyToAgent(address: String, reply: String, sessionKey: String? = null) {
         val clean = reply.trim()
         if (clean.isEmpty()) return
-        sendChatMessage(address, clean)
-        _ui.update { it.copy(toastMessage = "Sent reply to $address") }
+        val rt = (sessionKey?.let { sessions[it] }) ?: activeRuntime() ?: return
+        sendChatMessageOn(rt, address, clean)
+        toast("Sent reply to $address")
     }
 
     fun selectSpace(spaceId: String) {
-        _ui.update { cur ->
-            val nextWs = cur.workspace.selectSpace(spaceId)
-            val addr = nextWs.focusedTerminalAddress()
-            val rememberedMode = addr?.let { cur.paneViewportModes[it] } ?: ViewportMode.TERMINAL
-            cur.copy(workspace = nextWs, destination = AppDestination.WORKSPACE, viewportMode = rememberedMode)
-        }
-        _ui.value.workspace.focusedTerminalAddress()?.let { ensureAttached(it); markTerminalSeen(it) }
+        val rt = activeRuntime() ?: return
+        rt.workspace = rt.workspace.selectSpace(spaceId)
+        val addr = rt.workspace.focusedTerminalAddress()
+        val rememberedMode = addr?.let { _ui.value.paneViewportModes[it] } ?: ViewportMode.TERMINAL
+        _ui.update { it.copy(destination = AppDestination.WORKSPACE, viewportMode = rememberedMode) }
+        syncUiFromSessions()
+        addr?.let { ensureAttached(rt, it); markTerminalSeen(it) }
     }
 
     fun selectTab(tabId: String) {
-        _ui.update { cur ->
-            val nextWs = cur.workspace.selectTab(tabId)
-            val addr = nextWs.focusedTerminalAddress()
-            val rememberedMode = addr?.let { cur.paneViewportModes[it] } ?: ViewportMode.TERMINAL
-            cur.copy(workspace = nextWs, destination = AppDestination.WORKSPACE, viewportMode = rememberedMode)
-        }
-        _ui.value.workspace.focusedTerminalAddress()?.let { ensureAttached(it); markTerminalSeen(it) }
+        val rt = activeRuntime() ?: return
+        rt.workspace = rt.workspace.selectTab(tabId)
+        val addr = rt.workspace.focusedTerminalAddress()
+        val rememberedMode = addr?.let { _ui.value.paneViewportModes[it] } ?: ViewportMode.TERMINAL
+        _ui.update { it.copy(destination = AppDestination.WORKSPACE, viewportMode = rememberedMode) }
+        syncUiFromSessions()
+        addr?.let { ensureAttached(rt, it); markTerminalSeen(it) }
     }
 
     fun focusTerminal(address: String) {
-        _ui.update { cur ->
-            val nextWs = cur.workspace.focusTerminal(address)
-            val rememberedMode = cur.paneViewportModes[address] ?: ViewportMode.TERMINAL
-            cur.copy(workspace = nextWs, destination = AppDestination.WORKSPACE, viewportMode = rememberedMode)
-        }
-        ensureAttached(address)
+        val rt = activeRuntime() ?: sessions.values.firstOrNull { it.workspace.terminals.containsKey(address) } ?: return
+        rt.workspace = rt.workspace.focusTerminal(address)
+        val rememberedMode = _ui.value.paneViewportModes[address] ?: ViewportMode.TERMINAL
+        _ui.update { it.copy(activeSessionKey = rt.sessionKey, destination = AppDestination.WORKSPACE, viewportMode = rememberedMode) }
+        syncUiFromSessions()
+        ensureAttached(rt, address)
         markTerminalSeen(address)
     }
 
@@ -846,8 +1263,7 @@ class AppController(application: Application) : AndroidViewModel(application) {
         val panes = tab.root.allPanes()
         if (panes.size <= 1) return
         val idx = panes.indexOfFirst { it.id == tab.focusedPaneId }.coerceAtLeast(0)
-        val nextPane = panes[(idx + delta + panes.size) % panes.size]
-        focusTerminal(nextPane.terminal)
+        focusTerminal(panes[(idx + delta + panes.size) % panes.size].terminal)
     }
 
     fun cycleSpace(delta: Int) {
@@ -857,125 +1273,142 @@ class AppController(application: Application) : AndroidViewModel(application) {
         selectSpace(spaces[(idx + delta + spaces.size) % spaces.size].id)
     }
 
-    fun closePeek() = _ui.update { it.copy(workspace = it.workspace.copy(peekTerminalAddress = null)) }
-    fun togglePaneZoom(paneId: String? = null) = _ui.update { it.copy(workspace = it.workspace.toggleZoom(paneId)) }
+    fun closePeek() {
+        val rt = activeRuntime() ?: return
+        rt.workspace = rt.workspace.copy(peekTerminalAddress = null)
+        syncUiFromSessions()
+    }
+
+    fun togglePaneZoom(paneId: String? = null) {
+        val rt = activeRuntime() ?: return
+        rt.workspace = rt.workspace.toggleZoom(paneId)
+        syncUiFromSessions()
+    }
 
     fun splitFocusedPane(axis: HerdrDocument.Axis) {
+        val rt = activeRuntime() ?: return
+        val client = rt.herdrClient ?: run {
+            toast("Split panes require a Herdr Core session")
+            return
+        }
         viewModelScope.launch {
-            val activeSpace = _ui.value.workspace.activeSpace() ?: return@launch
+            val activeSpace = rt.workspace.activeSpace() ?: return@launch
             val paneId = "p-${localIdCounter.incrementAndGet()}"
             val splitId = "s-${localIdCounter.incrementAndGet()}"
-            val addr = if (herdrClient != null) {
-                runCatching { herdrClient!!.terminalRun(cwd = activeSpace.folder, onMachine = activeSpace.machine).address }.getOrElse { return@launch }
-            } else {
-                val id = "t${localIdCounter.incrementAndGet()}"
-                emulatorFor(id).feedText("dev@herdr:${activeSpace.folder}$ ")
-                _ui.update { cur ->
-                    cur.copy(workspace = cur.workspace.copy(terminals = cur.workspace.terminals + (id to TerminalRecord(id, "live", cwd = activeSpace.folder, title = "shell"))))
-                }
-                id
+            val addr = runCatching {
+                client.terminalRun(cwd = activeSpace.folder, onMachine = activeSpace.machine).address
+            }.getOrElse { err ->
+                toast("Split failed: ${err.message}")
+                return@launch
             }
-            _ui.update { cur -> cur.copy(workspace = cur.workspace.splitFocusedPane(axis, addr, paneId, splitId)) }
-            ensureAttached(addr)
-            syncDocIfConnected(activeSpace.machine)
+            rt.workspace = rt.workspace.splitFocusedPane(axis, addr, paneId, splitId)
+            syncUiFromSessions()
+            ensureAttached(rt, addr)
+            syncDocIfConnected(rt, activeSpace.machine)
         }
     }
 
     fun newTabInActiveSpace(name: String = "", command: String? = null) {
+        val rt = activeRuntime() ?: return
+        val client = rt.herdrClient ?: run {
+            toast("Tabs require a Herdr Core session")
+            return
+        }
         viewModelScope.launch {
-            val space = _ui.value.workspace.activeSpace() ?: return@launch
+            val space = rt.workspace.activeSpace() ?: return@launch
             val tabId = "tb-${localIdCounter.incrementAndGet()}"
             val paneId = "p-${localIdCounter.incrementAndGet()}"
-            val addr = if (herdrClient != null) {
-                runCatching { herdrClient!!.terminalRun(line = command, cwd = space.folder, onMachine = space.machine).address }.getOrElse { return@launch }
-            } else {
-                val id = "t${localIdCounter.incrementAndGet()}"
-                emulatorFor(id).feedText("dev@herdr:${space.folder}$ ${command.orEmpty()}\r\n$ ")
-                _ui.update { cur ->
-                    cur.copy(workspace = cur.workspace.copy(terminals = cur.workspace.terminals + (id to TerminalRecord(id, "live", cwd = space.folder, title = name.ifBlank { command ?: "shell" }))))
-                }
-                id
+            val addr = runCatching {
+                client.terminalRun(line = command, cwd = space.folder, onMachine = space.machine).address
+            }.getOrElse { err ->
+                toast("New tab failed: ${err.message}")
+                return@launch
             }
             val newTab = TabState(tabId, name, HerdrDocument.LayoutNode.Leaf(HerdrDocument.Pane(paneId, addr)), paneId)
-            _ui.update { cur ->
-                val updatedSpaces = cur.workspace.spaces.map { s -> if (s.id == space.id) s.copy(tabs = s.tabs + newTab, activeTabId = tabId) else s }
-                cur.copy(workspace = cur.workspace.copy(spaces = updatedSpaces, activeSpaceId = space.id))
-            }
-            ensureAttached(addr)
-            syncDocIfConnected(space.machine)
+            val updatedSpaces = rt.workspace.spaces.map { s -> if (s.id == space.id) s.copy(tabs = s.tabs + newTab, activeTabId = tabId) else s }
+            rt.workspace = rt.workspace.copy(spaces = updatedSpaces, activeSpaceId = space.id)
+            syncUiFromSessions()
+            ensureAttached(rt, addr)
+            syncDocIfConnected(rt, space.machine)
         }
     }
 
     fun newSpace(name: String, folder: String, machine: String? = null) {
+        val rt = activeRuntime() ?: return
+        val client = rt.herdrClient ?: run {
+            toast("New spaces require a Herdr Core session")
+            return
+        }
         viewModelScope.launch {
             val spaceId = HerdrDocument.qualify("sp-${localIdCounter.incrementAndGet()}", machine)
             val tabId = HerdrDocument.qualify("tb-${localIdCounter.incrementAndGet()}", machine)
             val paneId = HerdrDocument.qualify("p-${localIdCounter.incrementAndGet()}", machine)
-            val addr = if (herdrClient != null) {
-                runCatching { herdrClient!!.terminalRun(cwd = folder, onMachine = machine).address }.getOrElse { return@launch }
-            } else {
-                val id = HerdrDocument.qualify("t${localIdCounter.incrementAndGet()}", machine)
-                emulatorFor(id).feedText("dev@herdr:$folder$ ")
-                _ui.update { cur ->
-                    cur.copy(workspace = cur.workspace.copy(terminals = cur.workspace.terminals + (id to TerminalRecord(id, "live", cwd = folder, machine = machine, title = "shell"))))
-                }
-                id
+            val addr = runCatching {
+                client.terminalRun(cwd = folder, onMachine = machine).address
+            }.getOrElse { err ->
+                toast("Create space failed: ${err.message}")
+                return@launch
             }
             val tab = TabState(tabId, "", HerdrDocument.LayoutNode.Leaf(HerdrDocument.Pane(paneId, addr)), paneId)
             val space = SpaceState(spaceId, name, folder, machine = machine, tabs = listOf(tab), activeTabId = tabId)
-            _ui.update { cur -> cur.copy(workspace = cur.workspace.copy(spaces = cur.workspace.spaces + space, activeSpaceId = spaceId)) }
-            ensureAttached(addr)
-            syncDocIfConnected(machine)
+            rt.workspace = rt.workspace.copy(spaces = rt.workspace.spaces + space, activeSpaceId = spaceId)
+            syncUiFromSessions()
+            ensureAttached(rt, addr)
+            syncDocIfConnected(rt, machine)
         }
     }
 
     fun closePane(paneId: String) {
-        val spaceMachine = _ui.value.workspace.activeSpace()?.machine
-        _ui.update { it.copy(workspace = it.workspace.closePane(paneId)) }
-        syncDocIfConnected(spaceMachine)
+        val rt = activeRuntime() ?: return
+        val spaceMachine = rt.workspace.activeSpace()?.machine
+        rt.workspace = rt.workspace.closePane(paneId)
+        syncUiFromSessions()
+        syncDocIfConnected(rt, spaceMachine)
     }
 
     fun killTerminal(address: String) {
-        viewModelScope.launch(Dispatchers.IO) { runCatching { herdrClient?.terminalKill(address) } }
-        _ui.update { cur -> cur.copy(workspace = cur.workspace.copy(terminals = cur.workspace.terminals - address)) }
+        val rt = activeRuntime() ?: sessions.values.firstOrNull { it.workspace.terminals.containsKey(address) } ?: return
+        viewModelScope.launch(Dispatchers.IO) { runCatching { rt.herdrClient?.terminalKill(address) } }
+        rt.workspace = rt.workspace.copy(terminals = rt.workspace.terminals - address)
+        syncUiFromSessions()
         pushHomeWidgetUpdate()
         toast("Closed $address")
     }
 
     fun setTaskGoal(address: String, goal: String) {
+        val rt = activeRuntime() ?: return
         val trimmed = goal.trim()
         viewModelScope.launch(Dispatchers.IO) {
-            runCatching { herdrClient?.terminalLabel(address, mapOf("herdr.note.goal" to trimmed.ifEmpty { null }, "hctui.goal" to trimmed.ifEmpty { null })) }
+            runCatching { rt.herdrClient?.terminalLabel(address, mapOf("herdr.note.goal" to trimmed.ifEmpty { null }, "hctui.goal" to trimmed.ifEmpty { null })) }
         }
-        _ui.update { cur ->
-            val t = cur.workspace.terminals[address] ?: return@update cur
-            val nextLabels = if (trimmed.isEmpty()) t.labels - "herdr.note.goal" - "hctui.goal"
-            else t.labels + ("herdr.note.goal" to trimmed) + ("hctui.goal" to trimmed)
-            cur.copy(workspace = cur.workspace.copy(terminals = cur.workspace.terminals + (address to t.copy(labels = nextLabels))))
-        }
+        val t = rt.workspace.terminals[address] ?: return
+        val nextLabels = if (trimmed.isEmpty()) t.labels - "herdr.note.goal" - "hctui.goal"
+        else t.labels + ("herdr.note.goal" to trimmed) + ("hctui.goal" to trimmed)
+        rt.workspace = rt.workspace.copy(terminals = rt.workspace.terminals + (address to t.copy(labels = nextLabels)))
+        syncUiFromSessions()
     }
 
     fun togglePinTerminal(address: String) {
-        val t = _ui.value.workspace.terminals[address] ?: return
+        val rt = activeRuntime() ?: return
+        val t = rt.workspace.terminals[address] ?: return
         val nextPinned = !t.pinned
         viewModelScope.launch(Dispatchers.IO) {
-            runCatching { herdrClient?.terminalLabel(address, mapOf("herdr.pinned" to if (nextPinned) "true" else null)) }
+            runCatching { rt.herdrClient?.terminalLabel(address, mapOf("herdr.pinned" to if (nextPinned) "true" else null)) }
         }
-        _ui.update { cur ->
-            val nextLabels = if (nextPinned) t.labels + ("herdr.pinned" to "true") else t.labels - "herdr.pinned"
-            cur.copy(workspace = cur.workspace.copy(terminals = cur.workspace.terminals + (address to t.copy(labels = nextLabels))))
-        }
+        val nextLabels = if (nextPinned) t.labels + ("herdr.pinned" to "true") else t.labels - "herdr.pinned"
+        rt.workspace = rt.workspace.copy(terminals = rt.workspace.terminals + (address to t.copy(labels = nextLabels)))
+        syncUiFromSessions()
     }
 
     fun markTerminalSeen(address: String) {
-        val t = _ui.value.workspace.terminals[address] ?: return
+        val rt = activeRuntime() ?: return
+        val t = rt.workspace.terminals[address] ?: return
         if (t.turn <= 0L || t.seenTurn == t.turn) return
         viewModelScope.launch(Dispatchers.IO) {
-            runCatching { herdrClient?.terminalLabel(address, mapOf("herdr.seen" to t.turn.toString())) }
+            runCatching { rt.herdrClient?.terminalLabel(address, mapOf("herdr.seen" to t.turn.toString())) }
         }
-        _ui.update { cur ->
-            cur.copy(workspace = cur.workspace.copy(terminals = cur.workspace.terminals + (address to t.copy(labels = t.labels + ("herdr.seen" to t.turn.toString())))))
-        }
+        rt.workspace = rt.workspace.copy(terminals = rt.workspace.terminals + (address to t.copy(labels = t.labels + ("herdr.seen" to t.turn.toString()))))
+        syncUiFromSessions()
         pushHomeWidgetUpdate()
     }
 
@@ -987,15 +1420,16 @@ class AppController(application: Application) : AndroidViewModel(application) {
         selectTab(open[(idx + delta + open.size) % open.size].id)
     }
 
-    private fun syncDocIfConnected(machine: String?) {
-        val client = herdrClient ?: return
+    private fun syncDocIfConnected(rt: LiveSessionRuntime, machine: String?) {
+        val client = rt.herdrClient ?: return
         val key = machine ?: "local"
-        val doc = _ui.value.workspace.toDocumentForMachine(machine)
-        val version = _ui.value.workspace.docVersions[key] ?: 0L
+        val doc = rt.workspace.toDocumentForMachine(machine)
+        val version = rt.workspace.docVersions[key] ?: 0L
         viewModelScope.launch(Dispatchers.IO) {
             runCatching {
                 val nextVer = client.docSet(doc, version, onMachine = machine)
-                _ui.update { cur -> cur.copy(workspace = cur.workspace.copy(docVersions = cur.workspace.docVersions + (key to nextVer))) }
+                rt.workspace = rt.workspace.copy(docVersions = rt.workspace.docVersions + (key to nextVer))
+                syncUiFromSessions()
             }
         }
     }
@@ -1014,33 +1448,36 @@ class AppController(application: Application) : AndroidViewModel(application) {
     }
 
     fun syncRemoteChatJsonl(address: String) {
-        if (herdrClient == null && sshConnection == null) return
-        val cwd = _ui.value.workspace.terminals[address]?.cwd?.ifBlank { _ui.value.workspace.activeSpace()?.folder } ?: "."
-        val machine = _ui.value.workspace.terminals[address]?.machine
-        val agentApp = _ui.value.workspace.terminals[address]?.agentApp ?: "claude-code"
+        val rt = activeRuntime() ?: return
+        if (rt.herdrClient == null && rt.sshConnection == null) return
+        val cwd = rt.workspace.terminals[address]?.cwd?.ifBlank { rt.workspace.activeSpace()?.folder } ?: "."
+        val machine = rt.workspace.terminals[address]?.machine
+        val agentApp = rt.workspace.terminals[address]?.agentApp ?: "claude-code"
         viewModelScope.launch {
             val cmd = JsonlSessionReader.buildLocateLatestJsonlCommand(cwd)
             val rawJsonl = runCatching {
-                herdrClient?.machineExec(cmd, cwd = cwd, onMachine = machine)?.stdout
-                    ?: sshConnection?.execCommand(cmd)?.stdout
+                rt.herdrClient?.machineExec(cmd, cwd = cwd, onMachine = machine)?.stdout
+                    ?: rt.sshConnection?.execCommand(cmd)?.stdout
                     ?: ""
             }.getOrDefault("")
             val parsed = JsonlSessionReader.parseJsonlTranscript(
                 address = address,
                 jsonl = rawJsonl,
                 agentApp = agentApp,
-                existing = _ui.value.chatSessions[address],
+                existing = rt.chatSessions[address],
             )
             if (parsed != null) {
-                _ui.update { cur -> cur.copy(chatSessions = cur.chatSessions + (address to parsed)) }
-                toast("Synced ${parsed.messages.size} JSONL messages")
+                rt.chatSessions = rt.chatSessions + (address to parsed)
+                syncUiFromSessions()
+                toast("Synced ${parsed.messages.size} transcript messages")
             }
         }
     }
 
     fun currentChatSession(address: String): AgentChatSession {
-        _ui.value.chatSessions[address]?.let { return it }
-        val rec = _ui.value.workspace.terminals[address]
+        val rt = activeRuntime()
+        rt?.chatSessions?.get(address)?.let { return it }
+        val rec = rt?.workspace?.terminals?.get(address)
         val emu = emulatorFor(address)
         return ChatSessionParser.parseFromTerminalSnapshot(
             address = address,
@@ -1050,6 +1487,11 @@ class AppController(application: Application) : AndroidViewModel(application) {
     }
 
     fun sendChatMessage(address: String, text: String, attachments: List<String> = emptyList()) {
+        val rt = activeRuntime() ?: return
+        sendChatMessageOn(rt, address, text, attachments)
+    }
+
+    private fun sendChatMessageOn(rt: LiveSessionRuntime, address: String, text: String, attachments: List<String> = emptyList()) {
         val fullPayload = buildString {
             append(text.trim())
             if (attachments.isNotEmpty()) {
@@ -1058,62 +1500,73 @@ class AppController(application: Application) : AndroidViewModel(application) {
             }
         }.trim()
         if (fullPayload.isEmpty()) return
-        sendTerminalText(fullPayload + "\r", address)
-        _ui.update { cur ->
-            val existing = cur.chatSessions[address] ?: currentChatSession(address)
-            val userMsg = ChatMessage(UUID.randomUUID().toString(), ChatRole.USER, text.trim(), attachments = attachments)
-            cur.copy(chatSessions = cur.chatSessions + (address to existing.copy(messages = existing.messages + userMsg)))
+        val bytes = (fullPayload + "\r").toByteArray(Charsets.UTF_8)
+        rt.moshClient?.sendKeystrokes(bytes) ?: run {
+            val client = rt.herdrClient
+            val shell = rt.directShellHandle
+            viewModelScope.launch(Dispatchers.IO) {
+                if (client != null) {
+                    val ch = rt.attachedChannels[address]
+                    if (ch != null && !_ui.value.observeOnly) runCatching { client.sendInput(ch, bytes) }
+                    else runCatching { client.terminalSend(address, fullPayload + "\r") }
+                } else if (shell != null) {
+                    runCatching { shell.output.write(bytes); shell.output.flush() }
+                }
+            }
         }
+        val existing = rt.chatSessions[address] ?: currentChatSession(address)
+        val userMsg = ChatMessage(UUID.randomUUID().toString(), ChatRole.USER, text.trim(), attachments = attachments)
+        rt.chatSessions = rt.chatSessions + (address to existing.copy(messages = existing.messages + userMsg))
+        syncUiFromSessions()
     }
 
-    fun approveOrDenyAgent(address: String, approve: Boolean) {
-        val session = _ui.value.chatSessions[address]
+    fun approveOrDenyAgent(address: String, approve: Boolean, sessionKey: String? = null) {
+        val rt = (sessionKey?.let { sessions[it] })
+            ?: activeRuntime()
+            ?: sessions.values.firstOrNull { it.workspace.terminals.containsKey(address) }
+            ?: return
+        val session = rt.chatSessions[address]
         val payload = if (approve) session?.pendingApproval?.approvePayload ?: "y\r" else session?.pendingApproval?.denyPayload ?: "n\r"
-        sendTerminalText(payload, address)
-        _ui.update { cur ->
-            val nextSession = (cur.chatSessions[address] ?: currentChatSession(address)).copy(
-                pendingApproval = null,
-                messages = (cur.chatSessions[address]?.messages.orEmpty()) + ChatMessage(
-                    id = UUID.randomUUID().toString(),
-                    role = ChatRole.SYSTEM,
-                    text = if (approve) "✓ Approved by user" else "✗ Denied by user",
-                ),
-            )
-            cur.copy(
-                chatSessions = cur.chatSessions + (address to nextSession),
-                toastMessage = if (approve) "Approved $address" else "Denied $address",
-            )
+        val bytes = payload.toByteArray(Charsets.UTF_8)
+        rt.moshClient?.sendKeystrokes(bytes) ?: viewModelScope.launch(Dispatchers.IO) {
+            val client = rt.herdrClient
+            val shell = rt.directShellHandle
+            if (client != null) {
+                val ch = rt.attachedChannels[address]
+                if (ch != null && !_ui.value.observeOnly) runCatching { client.sendInput(ch, bytes) }
+                else runCatching { client.terminalSend(address, payload) }
+            } else if (shell != null) {
+                runCatching { shell.output.write(bytes); shell.output.flush() }
+            }
         }
+        val nextSession = (rt.chatSessions[address] ?: currentChatSession(address)).copy(
+            pendingApproval = null,
+            messages = rt.chatSessions[address]?.messages.orEmpty() + ChatMessage(
+                id = UUID.randomUUID().toString(),
+                role = ChatRole.SYSTEM,
+                text = if (approve) "Approved by user" else "Denied by user",
+            ),
+        )
+        rt.chatSessions = rt.chatSessions + (address to nextSession)
+        syncUiFromSessions()
+        toast(if (approve) "Approved $address" else "Denied $address")
         pushHomeWidgetUpdate()
     }
 
     fun setPermissionMode(address: String, mode: PermissionMode) {
+        val rt = activeRuntime() ?: return
         sendTerminalBytes(KeyEncoder.encodeSpecialKey(SpecialKey.SHIFT_TAB), address)
-        _ui.update { cur ->
-            val existing = cur.chatSessions[address] ?: currentChatSession(address)
-            cur.copy(chatSessions = cur.chatSessions + (address to existing.copy(permissionMode = mode)))
-        }
+        val existing = rt.chatSessions[address] ?: currentChatSession(address)
+        rt.chatSessions = rt.chatSessions + (address to existing.copy(permissionMode = mode))
+        syncUiFromSessions()
     }
 
     fun setChatModel(address: String, model: String) {
-        _ui.update { cur ->
-            val existing = cur.chatSessions[address] ?: currentChatSession(address)
-            cur.copy(chatSessions = cur.chatSessions + (address to existing.copy(modelName = model)))
-        }
+        val rt = activeRuntime() ?: return
+        val existing = rt.chatSessions[address] ?: currentChatSession(address)
+        rt.chatSessions = rt.chatSessions + (address to existing.copy(modelName = model))
+        syncUiFromSessions()
         toast("Model set to $model")
-    }
-
-    private fun updateDemoAgentStatus(address: String, statusWord: String) {
-        _ui.update { cur ->
-            val t = cur.workspace.terminals[address] ?: return@update cur
-            val next = t.copy(statusWord = statusWord, statusMs = System.currentTimeMillis(), turn = t.turn + 1)
-            val nextChat = cur.chatSessions[address]?.copy(pendingApproval = null)
-            cur.copy(
-                workspace = cur.workspace.copy(terminals = cur.workspace.terminals + (address to next)),
-                chatSessions = if (nextChat != null) cur.chatSessions + (address to nextChat) else cur.chatSessions,
-            )
-        }
-        pushHomeWidgetUpdate()
     }
 
     private fun notifyUrgentAgents(oldTerms: Map<String, TerminalRecord>, newTerms: Map<String, TerminalRecord>) {
@@ -1134,25 +1587,19 @@ class AppController(application: Application) : AndroidViewModel(application) {
     }
 
     private fun pushHomeWidgetUpdate() {
-        val ws = _ui.value.workspace
-        val agents = ws.sortedAgents()
-        val blocked = agents.count { it.effectiveStatus() == AgentStatus.BLOCKED }
-        val working = agents.count { it.effectiveStatus() == AgentStatus.WORKING }
-        val done = agents.count { it.effectiveStatus() == AgentStatus.DONE }
-        val hostLabel = when (val st = _ui.value.connectionStatus) {
-            is ConnectionStatus.Connected -> st.host.name
-            is ConnectionStatus.Connecting -> st.hostName
-            is ConnectionStatus.Demo -> "Demo"
-            is ConnectionStatus.Error -> "Offline"
-        }
+        val entries = _ui.value.inboxEntries
+        val blocked = entries.count { it.status == AgentStatus.BLOCKED }
+        val working = entries.count { it.status == AgentStatus.WORKING }
+        val done = entries.count { it.status == AgentStatus.DONE }
+        val hostLabel = activeRuntime()?.host?.displayName
+            ?: _ui.value.activeSessions.firstOrNull()?.hostName
+            ?: "Herdr"
         AgentStatusWidgetProvider.pushUpdate(getApplication(), hostLabel, blocked, working, done)
     }
 
     // ---- NFC YubiKey PIV & SSH Agent Sign Approval -------------------------
 
-    fun setPivAwaitingTap(awaiting: Boolean) {
-        _ui.update { it.copy(pivAwaitingTap = awaiting) }
-    }
+    fun setPivAwaitingTap(awaiting: Boolean) = _ui.update { it.copy(pivAwaitingTap = awaiting) }
 
     fun onNfcTagDiscovered(tag: Tag) {
         viewModelScope.launch(Dispatchers.IO) {
@@ -1288,207 +1735,377 @@ class AppController(application: Application) : AndroidViewModel(application) {
         toast("Rune ${rune.name}: ${rune.actionLabel}")
     }
 
-    // ---- Host Gateway: Diff, Files/SFTP, Web Preview, Multiplexer Picker ---
+    // ---- Real Host Gateway: Diff, Files/SFTP, Web Preview, Servers, Metrics -
 
     fun refreshDiff() {
-        val cwd = _ui.value.workspace.activeSpace()?.folder ?: "."
-        val machine = _ui.value.workspace.activeSpace()?.machine
-        if (herdrClient == null && sshConnection == null) {
-            _ui.update { it.copy(gateway = it.gateway.copy(diffFiles = DiffParser.parseUnifiedDiff(demoSeed.sampleDiff), diffLoading = false, diffError = null)) }
+        val rt = activeRuntime() ?: return
+        refreshDiffFor(rt)
+    }
+
+    private fun refreshDiffFor(rt: LiveSessionRuntime) {
+        val cwd = rt.workspace.activeSpace()?.folder ?: "."
+        val machine = rt.workspace.activeSpace()?.machine
+        if (rt.herdrClient == null && rt.sshConnection == null) {
+            rt.gateway = rt.gateway.copy(diffFiles = emptyList(), diffLoading = false, diffError = null)
+            syncUiFromSessions()
             return
         }
         viewModelScope.launch {
-            _ui.update { it.copy(gateway = it.gateway.copy(diffLoading = true, diffError = null)) }
+            rt.gateway = rt.gateway.copy(diffLoading = true, diffError = null)
+            syncUiFromSessions()
             val result = runCatching {
-                val raw = herdrClient?.machineExec("git diff", cwd = cwd, onMachine = machine)?.stdout
-                    ?: sshConnection?.execCommand("cd ${SshConnection.shellEscape(cwd)} 2>/dev/null && git diff")?.stdout
+                val raw = rt.herdrClient?.machineExec("git diff", cwd = cwd, onMachine = machine)?.stdout
+                    ?: rt.sshConnection?.execCommand("cd ${SshConnection.shellEscape(cwd)} 2>/dev/null && git diff")?.stdout
                     ?: ""
                 DiffParser.parseUnifiedDiff(raw)
             }
-            _ui.update { cur ->
-                result.fold(
-                    onSuccess = { files -> cur.copy(gateway = cur.gateway.copy(diffFiles = files, diffLoading = false)) },
-                    onFailure = { err -> cur.copy(gateway = cur.gateway.copy(diffLoading = false, diffError = err.message)) },
-                )
+            rt.gateway = result.fold(
+                onSuccess = { files -> rt.gateway.copy(diffFiles = files, diffLoading = false, diffError = null) },
+                onFailure = { err -> rt.gateway.copy(diffLoading = false, diffError = err.message) },
+            )
+            syncUiFromSessions()
+        }
+    }
+
+    fun stageDiffFile(path: String) {
+        val rt = activeRuntime() ?: return
+        val cwd = rt.workspace.activeSpace()?.folder ?: "."
+        val machine = rt.workspace.activeSpace()?.machine
+        viewModelScope.launch {
+            val safePath = SshConnection.shellEscape(path)
+            val cmd = "git add -- $safePath"
+            val ok = runCatching {
+                rt.herdrClient?.machineExec(cmd, cwd = cwd, onMachine = machine)
+                    ?: rt.sshConnection?.execCommand("cd ${SshConnection.shellEscape(cwd)} && $cmd")
+            }.isSuccess
+            if (ok) {
+                rt.gateway = rt.gateway.copy(stagedDiffPaths = rt.gateway.stagedDiffPaths + path)
+                toast("Staged $path")
+                refreshDiffFor(rt)
+            } else {
+                toast("Failed to stage $path")
+            }
+        }
+    }
+
+    fun discardDiffFile(path: String) {
+        val rt = activeRuntime() ?: return
+        val cwd = rt.workspace.activeSpace()?.folder ?: "."
+        val machine = rt.workspace.activeSpace()?.machine
+        viewModelScope.launch {
+            val safePath = SshConnection.shellEscape(path)
+            val cmd = "git checkout -- $safePath"
+            val ok = runCatching {
+                rt.herdrClient?.machineExec(cmd, cwd = cwd, onMachine = machine)
+                    ?: rt.sshConnection?.execCommand("cd ${SshConnection.shellEscape(cwd)} && $cmd")
+            }.isSuccess
+            if (ok) {
+                rt.gateway = rt.gateway.copy(discardedDiffPaths = rt.gateway.discardedDiffPaths + path)
+                toast("Discarded changes in $path")
+                refreshDiffFor(rt)
+            } else {
+                toast("Failed to discard $path")
             }
         }
     }
 
     fun refreshFiles(path: String = _ui.value.gateway.currentPath) {
-        val conn = sshConnection
-        if (conn == null) {
-            val entries = demoSeed.sampleFiles[path] ?: demoSeed.sampleFiles["/srv/work/hc-android"].orEmpty()
-            _ui.update { it.copy(gateway = it.gateway.copy(currentPath = path, files = entries, filesLoading = false, previewFilePath = null)) }
-            return
-        }
+        val rt = activeRuntime() ?: return
+        refreshFilesFor(rt, path)
+    }
+
+    private fun refreshFilesFor(rt: LiveSessionRuntime, path: String) {
+        val conn = rt.sshConnection ?: return
         viewModelScope.launch {
-            _ui.update { it.copy(gateway = it.gateway.copy(filesLoading = true, previewFilePath = null)) }
+            rt.gateway = rt.gateway.copy(filesLoading = true, previewFilePath = null)
+            syncUiFromSessions()
             val res = runCatching { conn.sftpList(path) }
-            _ui.update { cur ->
-                res.fold(
-                    onSuccess = { list -> cur.copy(gateway = cur.gateway.copy(currentPath = path, files = list, filesLoading = false)) },
-                    onFailure = { err -> cur.copy(gateway = cur.gateway.copy(filesLoading = false), toastMessage = "SFTP error: ${err.message}") },
-                )
-            }
+            res.fold(
+                onSuccess = { list ->
+                    val resolvedPath = list.firstOrNull()?.fullPath?.substringBeforeLast('/')?.ifBlank { "/" } ?: path
+                    rt.gateway = rt.gateway.copy(currentPath = resolvedPath, files = list, filesLoading = false)
+                },
+                onFailure = { err ->
+                    rt.gateway = rt.gateway.copy(filesLoading = false)
+                    toast("SFTP error: ${err.message}")
+                },
+            )
+            syncUiFromSessions()
         }
     }
 
     fun previewRemoteFile(entry: RemoteFileEntry) {
-        if (entry.isDirectory) { refreshFiles(entry.fullPath); return }
-        val conn = sshConnection
-        if (conn == null) {
-            val text = demoSeed.sampleFileContents[entry.fullPath]
-                ?: "// Preview of ${entry.fullPath}\n// Connect an SSH/Herdr host to read live remote files."
-            _ui.update { it.copy(gateway = it.gateway.copy(previewFilePath = entry.fullPath, previewFileContent = text)) }
-            return
-        }
+        val rt = activeRuntime() ?: return
+        if (entry.isDirectory) { refreshFilesFor(rt, entry.fullPath); return }
+        val conn = rt.sshConnection ?: return
         viewModelScope.launch {
             val content = runCatching { conn.sftpReadText(entry.fullPath) }.getOrElse { "Failed to read file: ${it.message}" }
-            _ui.update { it.copy(gateway = it.gateway.copy(previewFilePath = entry.fullPath, previewFileContent = content)) }
+            rt.gateway = rt.gateway.copy(previewFilePath = entry.fullPath, previewFileContent = content)
+            syncUiFromSessions()
         }
     }
 
-    fun closeFilePreview() = _ui.update { it.copy(gateway = it.gateway.copy(previewFilePath = null, previewFileContent = null)) }
+    fun closeFilePreview() {
+        val rt = activeRuntime() ?: return
+        rt.gateway = rt.gateway.copy(previewFilePath = null, previewFileContent = null)
+        syncUiFromSessions()
+    }
 
     fun uploadFileBytes(fileName: String, bytes: ByteArray, insertIntoTerminal: Boolean = true) {
+        val rt = activeRuntime() ?: run {
+            toast("Connect a host first to upload files")
+            return
+        }
         viewModelScope.launch {
-            val address = _ui.value.workspace.focusedTerminalAddress()
+            val address = rt.workspace.focusedTerminalAddress()
             val uploadedPath = when {
-                herdrClient != null && address != null -> runCatching { herdrClient!!.terminalPut(address, fileName, bytes) }.getOrNull()
-                sshConnection != null -> runCatching {
-                    sshConnection!!.sftpUploadBytes("${_ui.value.gateway.currentPath.trimEnd('/')}/$fileName", bytes)
+                rt.herdrClient != null && address != null -> runCatching { rt.herdrClient!!.terminalPut(address, fileName, bytes) }.getOrNull()
+                rt.sshConnection != null -> runCatching {
+                    val base = rt.gateway.currentPath.trimEnd('/').ifBlank { "~" }
+                    rt.sshConnection!!.sftpUploadBytes("$base/$fileName", bytes)
                 }.getOrNull()
-                else -> "/tmp/demo-uploads/$fileName"
+                else -> null
             }
             if (uploadedPath != null) {
                 if (insertIntoTerminal) sendTerminalText("$uploadedPath ", address)
                 toast("Uploaded to $uploadedPath")
-                refreshFiles()
-            } else toast("Upload failed")
+                refreshFilesFor(rt, rt.gateway.currentPath)
+            } else {
+                toast("Upload failed")
+            }
         }
     }
 
+    fun refreshAllDiscoveredServers() {
+        sessions.values.forEach { rt -> refreshServersFor(rt) }
+    }
+
+    private fun refreshServersFor(rt: LiveSessionRuntime) {
+        val conn = rt.sshConnection ?: return
+        viewModelScope.launch {
+            rt.gateway = rt.gateway.copy(serversLoading = true)
+            syncUiFromSessions()
+            val list = runCatching { conn.discoverListeningPorts() }.getOrDefault(emptyList())
+            rt.gateway = rt.gateway.copy(discoveredServers = list, serversLoading = false)
+            syncUiFromSessions()
+        }
+    }
+
+    fun openDevServerInPreview(server: RemoteDevServer) {
+        val rt = sessions.values.firstOrNull { it.host.id == server.hostId } ?: activeRuntime() ?: return
+        _ui.update { it.copy(activeSessionKey = rt.sessionKey, showHomeServersSheet = false, destination = AppDestination.WEB_PREVIEW) }
+        syncUiFromSessions()
+        startPortForward(server.port)
+    }
+
     fun startPortForward(remotePort: Int, localPort: Int = 0) {
-        val conn = sshConnection
-        if (conn == null) {
-            _ui.update { it.copy(gateway = it.gateway.copy(webPreviewUrl = "http://127.0.0.1:$remotePort"), toastMessage = "Demo preview pointed to :$remotePort") }
+        val rt = activeRuntime() ?: run {
+            toast("Connect a host first to forward ports")
+            return
+        }
+        val conn = rt.sshConnection ?: run {
+            toast("SSH transport not connected")
             return
         }
         viewModelScope.launch {
             runCatching { conn.startLocalPortForward(localPort, "127.0.0.1", remotePort) }
                 .onSuccess { fwd ->
-                    _ui.update { cur ->
-                        cur.copy(
-                            gateway = cur.gateway.copy(activeForwards = conn.listActiveForwards(), webPreviewUrl = "http://127.0.0.1:${fwd.localPort}"),
-                            toastMessage = "Forwarding 127.0.0.1:${fwd.localPort} → :${fwd.remotePort}",
-                        )
-                    }
+                    rt.gateway = rt.gateway.copy(
+                        activeForwards = conn.listActiveForwards(),
+                        webPreviewUrl = "http://127.0.0.1:${fwd.localPort}",
+                    )
+                    syncUiFromSessions()
+                    toast("Forwarding 127.0.0.1:${fwd.localPort} → :${fwd.remotePort}")
                 }
                 .onFailure { toast("Port forward failed: ${it.message}") }
         }
     }
 
     fun stopPortForward(localPort: Int) {
-        val conn = sshConnection ?: return
+        val rt = activeRuntime() ?: return
+        val conn = rt.sshConnection ?: return
         viewModelScope.launch {
             conn.stopLocalPortForward(localPort)
-            _ui.update { it.copy(gateway = it.gateway.copy(activeForwards = conn.listActiveForwards())) }
+            rt.gateway = rt.gateway.copy(activeForwards = conn.listActiveForwards())
+            syncUiFromSessions()
         }
     }
 
-    fun setWebPreviewUrl(url: String) = _ui.update { it.copy(gateway = it.gateway.copy(webPreviewUrl = url)) }
+    fun setWebPreviewUrl(url: String) {
+        val rt = activeRuntime() ?: return
+        rt.gateway = rt.gateway.copy(webPreviewUrl = url)
+        syncUiFromSessions()
+    }
 
     fun discoverRemoteMultiplexers() {
-        val conn = sshConnection
-        if (conn == null) {
-            _ui.update {
-                it.copy(
-                    gateway = it.gateway.copy(
-                        remoteSessions = listOf(
-                            RemoteSessionCandidate("herdr", "default", "herdr-core 0.2.0 · 5 live terminals", 1, 3),
-                            RemoteSessionCandidate("tmux", "main", "3 win · attached", 1, 3),
-                        )
-                    ),
-                    showMultiplexerSheet = true,
-                )
-            }
+        val rt = activeRuntime() ?: run {
+            toast("Connect a host first to discover tmux / Herdr sessions")
             return
         }
+        val conn = rt.sshConnection ?: return
         viewModelScope.launch {
-            val sessions = runCatching { conn.discoverMultiplexerSessions() }.getOrDefault(emptyList())
-            _ui.update { it.copy(gateway = it.gateway.copy(remoteSessions = sessions), showMultiplexerSheet = true) }
+            val found = runCatching { conn.discoverMultiplexerSessions() }.getOrDefault(emptyList())
+            rt.gateway = rt.gateway.copy(remoteSessions = found)
+            _ui.update { it.copy(showMultiplexerSheet = true) }
+            syncUiFromSessions()
         }
     }
 
     fun attachDiscoveredSession(candidate: RemoteSessionCandidate) {
         _ui.update { it.copy(showMultiplexerSheet = false) }
-        val activeHost = (ui.value.connectionStatus as? ConnectionStatus.Connected)?.host ?: return
+        val rt = activeRuntime() ?: return
         val nextHost = if (candidate.kind == "tmux") {
-            activeHost.copy(transport = TransportMode.TMUX, tmuxSession = candidate.name)
+            rt.host.copy(transport = TransportMode.TMUX, tmuxSession = candidate.name)
         } else {
-            activeHost.copy(transport = TransportMode.HERDR_CORE, herdrSession = candidate.name)
+            rt.host.copy(transport = TransportMode.HERDR_CORE, herdrSession = candidate.name)
         }
-        connectHost(nextHost)
+        rt.host = nextHost
+        launchSessionConnect(rt, passwordOverride = null, passphraseOverride = null)
     }
 
-    // ---- Hosts, Keys, Bonjour LAN Scan, QR URI Import ----------------------
+    fun fetchHostMetrics(sessionKey: String? = _ui.value.activeSessionKey) {
+        val rt = sessionKey?.let { sessions[it] } ?: activeRuntime() ?: run {
+            toast("Connect a host to view live metrics")
+            return
+        }
+        val conn = rt.sshConnection ?: run {
+            toast("Host is not connected")
+            return
+        }
+        _ui.update { it.copy(showHostMetricsSheet = true, metricsLoading = true) }
+        viewModelScope.launch {
+            val snap = runCatching { conn.fetchHostMetrics() }.getOrNull()
+            _ui.update { it.copy(activeHostMetrics = snap, metricsLoading = false) }
+            if (snap == null) toast("Unable to read host metrics")
+        }
+    }
 
-    fun saveHost(host: HostProfile) {
+    // ---- Hosts CRUD, Real Reachability Testing, Keys, Bonjour LAN, QR URI --
+
+    fun saveHost(host: HostProfile, showToast: Boolean = true) {
         _ui.update { cur ->
             val exists = cur.hosts.any { it.id == host.id }
             cur.copy(hosts = if (exists) cur.hosts.map { if (it.id == host.id) host else it } else cur.hosts + host)
         }
         persistVault()
-        toast("Saved host ${host.name}")
+        if (showToast) toast("Saved ${host.displayName}")
+    }
+
+    fun duplicateHost(host: HostProfile) {
+        val copy = host.copy(
+            id = UUID.randomUUID().toString(),
+            name = "${host.displayName} Copy",
+            lastConnectedMs = 0L,
+        )
+        saveHost(copy, showToast = false)
+        toast("Duplicated ${host.displayName}")
     }
 
     fun deleteHost(hostId: String) {
-        _ui.update { cur -> cur.copy(hosts = cur.hosts.filterNot { it.id == hostId }) }
+        // Also close any active sessions for this host
+        sessionOrder.filter { sessions[it]?.host?.id == hostId }.forEach { closeSession(it) }
+        _ui.update { cur ->
+            cur.copy(
+                hosts = cur.hosts.filterNot { it.id == hostId },
+                hostTestResults = cur.hostTestResults - hostId,
+            )
+        }
         persistVault()
+        toast("Deleted host")
+    }
+
+    fun testHost(host: HostProfile, onComplete: ((HostProbeResult) -> Unit)? = null) {
+        viewModelScope.launch {
+            _ui.update { it.copy(hostTestResults = it.hostTestResults + (host.id to HostTestStatus.Testing)) }
+            val key = host.keyId?.let { id -> _ui.value.sshKeys.firstOrNull { it.id == id } }
+            val jumpHost = host.jumpHostId?.let { id -> _ui.value.hosts.firstOrNull { it.id == id } }
+            val jumpKey = jumpHost?.keyId?.let { id -> _ui.value.sshKeys.firstOrNull { it.id == id } }
+            val pinMap = _ui.value.knownHosts.associateBy { it.hostPort }
+            val result = SshConnector.testHost(
+                host = host,
+                key = key,
+                jumpHost = jumpHost,
+                jumpKey = jumpKey,
+                knownPins = pinMap,
+                onHostKeyPinned = { pin ->
+                    _ui.update { cur ->
+                        val nextPins = cur.knownHosts.filterNot { it.hostPort == pin.hostPort } + pin
+                        cur.copy(knownHosts = nextPins)
+                    }
+                    persistVault()
+                },
+            )
+            val status = if (result.authenticated) {
+                HostTestStatus.Success(result.rttMs, result.capabilities)
+            } else {
+                HostTestStatus.Failed(result.error ?: "Unreachable")
+            }
+            _ui.update { it.copy(hostTestResults = it.hostTestResults + (host.id to status)) }
+            onComplete?.invoke(result)
+        }
+    }
+
+    fun testAllHosts() {
+        val list = _ui.value.hosts
+        if (list.isEmpty()) return
+        list.forEach { testHost(it) }
     }
 
     fun importHostFromUri(rawUri: String): Boolean {
         val parsed = HostUriParser.parse(rawUri) ?: return false
-        saveHost(parsed)
+        saveHost(parsed, showToast = false)
+        toast("Added ${parsed.displayName}")
         return true
     }
 
-    fun generateSshKey(name: String, algorithm: String = "ED25519") {
-        viewModelScope.launch(Dispatchers.Default) {
-            val record = EncryptedKeyStore.generateKeyPair(name.ifBlank { "hc-${algorithm.lowercase()}" }, algorithm)
-            _ui.update { cur -> cur.copy(sshKeys = cur.sshKeys + record) }
-            persistVault()
-            toast("Generated ${record.algorithm} key ${record.name}")
-        }
+    fun generateSshKey(name: String, algorithm: String): SshKeyRecord {
+        val record = EncryptedKeyStore.generateKeyPair(name.ifBlank { "herdr-${algorithm.lowercase()}" }, algorithm)
+        _ui.update { it.copy(sshKeys = it.sshKeys + record) }
+        persistVault()
+        toast("Generated ${record.algorithm} key ${record.name}")
+        return record
     }
 
-    fun importSshKey(name: String, privateKeyPem: String, publicKey: String) {
-        val fp = EncryptedKeyStore.computeOpenSshSha256(publicKey.toByteArray())
-        val rec = SshKeyRecord(
+    fun importSshKey(name: String, privateKeyPem: String, publicKeyOpenSsh: String = "", hasPassphrase: Boolean = false) {
+        val fp = EncryptedKeyStore.computeOpenSshSha256(privateKeyPem.toByteArray(Charsets.UTF_8))
+        val algo = when {
+            privateKeyPem.contains("ED25519", ignoreCase = true) -> "ED25519"
+            privateKeyPem.contains("RSA", ignoreCase = true) -> "RSA"
+            else -> "ECDSA"
+        }
+        val record = SshKeyRecord(
             name = name.ifBlank { "imported-key" },
-            algorithm = if (privateKeyPem.contains("RSA")) "RSA" else "ED25519",
-            publicKeyOpenSsh = publicKey.trim(),
+            algorithm = algo,
+            publicKeyOpenSsh = publicKeyOpenSsh.ifBlank { "imported ($algo)" },
             privateKeyPem = privateKeyPem.trim(),
             fingerprintSha256 = fp,
+            hasPassphrase = hasPassphrase,
         )
-        _ui.update { cur -> cur.copy(sshKeys = cur.sshKeys + rec) }
+        _ui.update { it.copy(sshKeys = it.sshKeys + record) }
         persistVault()
-        toast("Imported SSH key ${rec.name}")
+        toast("Imported key ${record.name}")
     }
 
     fun deleteSshKey(keyId: String) {
-        _ui.update { cur -> cur.copy(sshKeys = cur.sshKeys.filterNot { it.id == keyId }) }
+        _ui.update { cur ->
+            cur.copy(
+                sshKeys = cur.sshKeys.filterNot { it.id == keyId },
+                hosts = cur.hosts.map { if (it.keyId == keyId) it.copy(keyId = null) else it },
+            )
+        }
         persistVault()
     }
 
     fun removeKnownHost(hostPort: String) {
         _ui.update { cur -> cur.copy(knownHosts = cur.knownHosts.filterNot { it.hostPort == hostPort }) }
         persistVault()
+        toast("Removed pinned host key for $hostPort")
     }
 
     fun toggleBonjourLanScan() {
         if (_ui.value.isScanningLan) {
-            lanScanJob?.cancel(); lanScanJob = null
+            lanScanJob?.cancel()
+            lanScanJob = null
             _ui.update { it.copy(isScanningLan = false) }
             return
         }
@@ -1498,103 +2115,103 @@ class AppController(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private fun updateHostLastConnected(hostId: String) {
+    fun openLocalSshScanner() {
+        _ui.update { it.copy(showLocalSshSheet = true, showConnectChooserSheet = false) }
+        if (!_ui.value.isScanningLan) toggleBonjourLanScan()
+    }
+
+    fun closeLocalSshScanner() {
+        _ui.update { it.copy(showLocalSshSheet = false) }
+        if (_ui.value.isScanningLan) toggleBonjourLanScan()
+    }
+
+    private fun updateHostLastConnected(hostId: String, markPaired: Boolean = false) {
         val now = System.currentTimeMillis()
-        _ui.update { cur -> cur.copy(hosts = cur.hosts.map { if (it.id == hostId) it.copy(lastConnectedMs = now) else it }) }
+        _ui.update { cur ->
+            cur.copy(
+                hosts = cur.hosts.map {
+                    if (it.id == hostId) it.copy(lastConnectedMs = now, isPaired = it.isPaired || markPaired) else it
+                }
+            )
+        }
         persistVault()
     }
 
-    // ---- Voice Dictation, Shortcuts, Settings & Navigation -----------------
+    // ---- Settings, Shortcuts, Dictation & UI Overlays ----------------------
 
-    fun commitDictationTranscript(rawText: String, sendEnter: Boolean = false) {
-        val finalText = DictationEngine.applyReplacements(rawText, settings.value.dictationReplacements)
-        val addr = _ui.value.workspace.focusedTerminalAddress()
-        if (_ui.value.viewportMode == ViewportMode.CHAT && addr != null && sendEnter) {
-            sendChatMessage(addr, finalText)
-        } else {
-            sendTerminalText(if (sendEnter) "$finalText\r" else finalText, addr)
-        }
-        val rec = TranscriptionRecord(UUID.randomUUID().toString(), rawText, finalText, System.currentTimeMillis(), addr)
-        updateSettings { it.copy(transcriptions = listOf(rec) + it.transcriptions) }
-        _ui.update { it.copy(showDictationSheet = false, toastMessage = "Dictated: $finalText") }
+    fun updateSettings(transform: (AppSettings) -> AppSettings) {
+        viewModelScope.launch { settingsRepo.update(transform) }
     }
 
     fun addShortcut(shortcut: TerminalShortcut) {
         updateSettings { it.copy(shortcuts = it.shortcuts + shortcut) }
-        toast("Added shortcut ${shortcut.label}")
     }
 
-    fun deleteShortcut(id: String) = updateSettings { it.copy(shortcuts = it.shortcuts.filterNot { s -> s.id == id }) }
+    fun addShortcut(label: String, sequence: String) {
+        val sc = TerminalShortcut(
+            id = UUID.randomUUID().toString(),
+            label = label.trim(),
+            description = "Custom shortcut",
+            category = "Custom",
+            sequence = sequence,
+        )
+        addShortcut(sc)
+    }
+
+    fun deleteShortcut(id: String) = updateSettings { s -> s.copy(shortcuts = s.shortcuts.filterNot { it.id == id }) }
 
     fun addDictationReplacement(spoken: String, replacement: String) {
         val rule = DictationReplacement(UUID.randomUUID().toString(), spoken.trim(), replacement.trim())
         updateSettings { it.copy(dictationReplacements = it.dictationReplacements + rule) }
     }
 
-    fun deleteDictationReplacement(id: String) =
-        updateSettings { it.copy(dictationReplacements = it.dictationReplacements.filterNot { r -> r.id == id }) }
+    fun deleteDictationReplacement(id: String) = updateSettings { s -> s.copy(dictationReplacements = s.dictationReplacements.filterNot { it.id == id }) }
 
-    fun updateSettings(transform: (AppSettings) -> AppSettings) {
-        viewModelScope.launch { settingsRepo.update(transform) }
-    }
-
-    fun stageDiffFile(path: String) {
-        val cwd = _ui.value.workspace.activeSpace()?.folder ?: "."
-        val machine = _ui.value.workspace.activeSpace()?.machine
-        if (herdrClient != null || sshConnection != null) {
-            viewModelScope.launch {
-                val cmd = "git add -- ${SshConnection.shellEscape(path)}"
-                runCatching {
-                    herdrClient?.machineExec(cmd, cwd = cwd, onMachine = machine)
-                        ?: sshConnection?.execCommand("cd ${SshConnection.shellEscape(cwd)} && $cmd")
-                }
-                refreshDiff()
-            }
-        }
-        _ui.update { cur ->
-            val already = path in cur.gateway.stagedDiffPaths
-            val next = if (already) cur.gateway.stagedDiffPaths - path else cur.gateway.stagedDiffPaths + path
-            cur.copy(
-                gateway = cur.gateway.copy(stagedDiffPaths = next),
-                toastMessage = if (already) "Unstaged $path" else "Staged $path",
-            )
-        }
-    }
-
-    fun discardDiffFile(path: String) {
-        val cwd = _ui.value.workspace.activeSpace()?.folder ?: "."
-        val machine = _ui.value.workspace.activeSpace()?.machine
-        if (herdrClient != null || sshConnection != null) {
-            viewModelScope.launch {
-                val cmd = "git checkout -- ${SshConnection.shellEscape(path)}"
-                runCatching {
-                    herdrClient?.machineExec(cmd, cwd = cwd, onMachine = machine)
-                        ?: sshConnection?.execCommand("cd ${SshConnection.shellEscape(cwd)} && $cmd")
-                }
-                refreshDiff()
-            }
-        }
-        _ui.update { cur ->
-            cur.copy(
-                gateway = cur.gateway.copy(
-                    diffFiles = cur.gateway.diffFiles.filterNot { it.path == path },
-                    discardedDiffPaths = cur.gateway.discardedDiffPaths + path,
-                ),
-                toastMessage = "Discarded changes in $path",
-            )
-        }
+    fun commitDictationTranscript(rawText: String, sendEnter: Boolean) {
+        val processed = DictationEngine.applyReplacements(rawText, settings.value.dictationReplacements)
+        if (processed.isBlank()) return
+        val record = TranscriptionRecord(
+            id = UUID.randomUUID().toString(),
+            rawText = rawText,
+            finalText = processed,
+            timestampMs = System.currentTimeMillis(),
+            targetTerminal = _ui.value.workspace.focusedTerminalAddress(),
+        )
+        updateSettings { it.copy(transcriptions = listOf(record) + it.transcriptions.take(49)) }
+        val payload = if (sendEnter) "$processed\r" else "$processed "
+        sendTerminalText(payload)
+        _ui.update { it.copy(showDictationSheet = false) }
     }
 
     fun navigate(destination: AppDestination) {
-        if (destination == AppDestination.INBOX) {
-            _ui.update { it.copy(destination = AppDestination.HOME, homePageIndex = 1) }
-            return
+        _ui.update { cur ->
+            val back = if (cur.destination != destination) cur.destination else cur.backStackDestination
+            cur.copy(
+                backStackDestination = back,
+                destination = destination,
+                homePageIndex = when (destination) {
+                    AppDestination.INBOX -> 1
+                    AppDestination.HOME -> 0
+                    else -> cur.homePageIndex
+                },
+            )
         }
-        _ui.update { it.copy(destination = destination) }
-        if (destination == AppDestination.DIFF) refreshDiff()
-        if (destination == AppDestination.FILES && _ui.value.gateway.files.isEmpty()) refreshFiles()
+        when (destination) {
+            AppDestination.DIFF -> refreshDiff()
+            AppDestination.FILES -> refreshFiles()
+            AppDestination.WEB_PREVIEW -> refreshAllDiscoveredServers()
+            else -> {}
+        }
     }
 
+    fun setShowConnectChooserSheet(show: Boolean) = _ui.update { it.copy(showConnectChooserSheet = show) }
+    fun setShowHomeStyleSheet(show: Boolean) = _ui.update { it.copy(showHomeStyleSheet = show) }
+    fun setShowHomeServersSheet(show: Boolean) {
+        _ui.update { it.copy(showHomeServersSheet = show) }
+        if (show) refreshAllDiscoveredServers()
+    }
+    fun setShowSessionDetailsSheet(show: Boolean) = _ui.update { it.copy(showSessionDetailsSheet = show) }
+    fun setShowHostMetricsSheet(show: Boolean) = _ui.update { it.copy(showHostMetricsSheet = show) }
     fun setShowCommandPalette(show: Boolean) = _ui.update { it.copy(showCommandPalette = show) }
     fun setShowShortcutsSheet(show: Boolean) = _ui.update { it.copy(showShortcutsSheet = show) }
     fun setShowDictationSheet(show: Boolean) = _ui.update { it.copy(showDictationSheet = show) }
@@ -1605,17 +2222,19 @@ class AppController(application: Application) : AndroidViewModel(application) {
     fun setShowHistorySheet(show: Boolean) = _ui.update { it.copy(showHistorySheet = show) }
     fun setShowJumpToSheet(show: Boolean) = _ui.update { it.copy(showJumpToSheet = show) }
 
-    fun toast(msg: String) = _ui.update { it.copy(toastMessage = msg) }
+    fun toast(message: String) = _ui.update { it.copy(toastMessage = message) }
     fun clearToast() = _ui.update { it.copy(toastMessage = null) }
 
     private fun bumpTerminalRevision() = _ui.update { it.copy(terminalRevision = it.terminalRevision + 1) }
 
     override fun onCleared() {
         super.onCleared()
-        roamingMonitor.stop()
         lanScanJob?.cancel()
+        roamingMonitor.stop()
         whisperEngine.close()
-        disconnectTransportOnly()
-        emulators.values.forEach { it.close() }
+        sessions.values.forEach { it.closeCompletely() }
+        sessions.clear()
+        fallbackEmulators.values.forEach { runCatching { it.close() } }
+        fallbackEmulators.clear()
     }
 }
