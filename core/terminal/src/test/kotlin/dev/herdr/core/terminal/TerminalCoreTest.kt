@@ -66,4 +66,38 @@ class TerminalCoreTest {
         )
         assertEquals("Open herdr and check herderd with tmux and Claude", out)
     }
+
+    @Test
+    fun kittyGraphicsAndSixelDecodeInlineImages() {
+        val vt = VtEmulator(cols = 40, rows = 12)
+        // Kitty Graphics: 2x1 RGBA image (8 bytes base64)
+        val rgba = byteArrayOf(
+            255.toByte(), 0, 0, 255.toByte(),
+            0, 255.toByte(), 0, 255.toByte(),
+        )
+        val b64 = java.util.Base64.getEncoder().encodeToString(rgba)
+        vt.feedText("\u001B_Gf=32,s=2,v=1,i=7,c=8,r=3;$b64\u001B\\")
+        // Sixel image
+        vt.feedText("\u001BPq#1;2;100;0;0#1~~~~~\u001B\\")
+
+        val snap = vt.snapshot()
+        assertEquals(2, snap.images.size)
+        assertEquals("7", snap.images[0].id)
+        assertEquals(2, snap.images[0].pixelWidth)
+        assertTrue(snap.images[1].id.startsWith("sixel-"))
+    }
+
+    @Test
+    fun gestureRuneRecognizerMatchesDrawnStrokesAndThemeJsonRoundTrips() {
+        val drawnZ = listOf(
+            StrokePoint(10f, 10f), StrokePoint(60f, 12f), StrokePoint(110f, 10f),
+            StrokePoint(60f, 60f), StrokePoint(12f, 110f), StrokePoint(65f, 108f), StrokePoint(112f, 112f),
+        )
+        val match = RuneStrokeRecognizer.recognize(drawnZ)
+        assertTrue(match != null && match.rune.name == "Z" && match.rune.actionKey == "zoom")
+
+        val exported = TerminalThemes.exportThemeJson(TerminalThemes.TokyoNight)
+        val parsed = TerminalThemes.parseThemeJson(exported)
+        assertEquals("tokyo-night", parsed?.id)
+    }
 }

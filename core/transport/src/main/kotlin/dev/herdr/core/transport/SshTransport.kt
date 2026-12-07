@@ -417,7 +417,7 @@ object SshConnector {
         val config = Properties().apply {
             put("StrictHostKeyChecking", "no")
             put("PreferredAuthentications", when (host.authMethod) {
-                AuthMethod.SSH_KEY -> "publickey,keyboard-interactive,password"
+                AuthMethod.SSH_KEY, AuthMethod.NFC_PIV_SMARTCARD -> "publickey,keyboard-interactive,password"
                 AuthMethod.PASSWORD -> "password,keyboard-interactive,publickey"
                 AuthMethod.KEYBOARD_INTERACTIVE -> "keyboard-interactive,password,publickey"
             })

@@ -207,4 +207,19 @@ class HerdrCoreTest {
         assertEquals(2, diff[0].additions)
         assertEquals(1, diff[0].deletions)
     }
+
+    @Test
+    fun jsonlSessionReaderParsesClaudeThinkingToolsUsageAndSubagents() {
+        val jsonl = """
+            {"uuid":"u1","type":"user","message":{"role":"user","content":"Implement Mosh SSP"}}
+            {"uuid":"u2","type":"assistant","message":{"role":"assistant","model":"claude-opus-4-6","usage":{"input_tokens":42000},"content":[{"type":"thinking","thinking":"Checking RFC 7253 OCB3 vectors"},{"type":"tool_use","id":"tu1","name":"Agent","input":{"description":"verify OCB3"}},{"type":"text","text":"Implemented AES-128-OCB3 and Mosh SSP."}]}}
+        """.trimIndent()
+        val parsed = JsonlSessionReader.parseJsonlTranscript("t1", jsonl)
+        assertNotNull(parsed)
+        assertEquals("claude-opus-4-6", parsed!!.modelName)
+        assertEquals(2, parsed.messages.size)
+        assertEquals("Checking RFC 7253 OCB3 vectors", parsed.messages[1].thinking)
+        assertEquals(1, parsed.subagents.size)
+        assertEquals(21, parsed.contextUsagePercent)
+    }
 }

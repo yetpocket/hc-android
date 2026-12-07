@@ -85,6 +85,8 @@ dependencies {
     implementation(libs.coroutines.android)
     implementation(libs.serialization.json)
     implementation(libs.datastore.preferences)
+    implementation(libs.okhttp)
+    implementation(libs.zxing)
 
     testImplementation(libs.junit)
 }

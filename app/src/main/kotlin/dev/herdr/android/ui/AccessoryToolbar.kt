@@ -42,9 +42,11 @@ fun AccessoryToolbar(
     onArmRightClick: () -> Unit,
     onOpenDictation: () -> Unit,
     onOpenShortcuts: () -> Unit,
+    onOpenDrawRune: () -> Unit,
     onPaste: () -> Unit,
     onUploadFile: () -> Unit,
     onCopyScreen: () -> Unit,
+    onCaptureScreenshot: () -> Unit,
     onToggleZen: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -89,9 +91,11 @@ fun AccessoryToolbar(
             onClick = onOpenDictation,
         )
         KeyCap("Runes") { onOpenShortcuts() }
+        KeyCap("Draw") { onOpenDrawRune() }
         KeyCap("Paste") { onPaste() }
         KeyCap("Upload") { onUploadFile() }
         KeyCap("Copy") { onCopyScreen() }
+        KeyCap("Shot") { onCaptureScreenshot() }
         KeyCap(
             label = if (zenMode) "Exit Zen" else "Zen",
             active = zenMode,

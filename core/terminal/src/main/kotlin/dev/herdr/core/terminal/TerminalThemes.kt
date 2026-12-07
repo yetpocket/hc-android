@@ -270,5 +270,17 @@ object TerminalThemes {
         RosePineDawn,
     )
 
-    fun byId(id: String): TerminalTheme = all.firstOrNull { it.id == id } ?: HerdrDark
+    fun byId(id: String, customThemes: List<TerminalTheme> = emptyList()): TerminalTheme =
+        (all + customThemes).firstOrNull { it.id == id } ?: HerdrDark
+
+    fun parseThemeJson(rawJson: String): TerminalTheme? = runCatching {
+        val json = kotlinx.serialization.json.Json { ignoreUnknownKeys = true }
+        val theme = json.decodeFromString(TerminalTheme.serializer(), rawJson.trim())
+        if (theme.ansi.size >= 16) theme else null
+    }.getOrNull()
+
+    fun exportThemeJson(theme: TerminalTheme): String {
+        val json = kotlinx.serialization.json.Json { encodeDefaults = true }
+        return json.encodeToString(TerminalTheme.serializer(), theme)
+    }
 }

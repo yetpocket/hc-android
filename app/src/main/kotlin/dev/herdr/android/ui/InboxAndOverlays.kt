@@ -51,6 +51,8 @@ import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import dev.herdr.android.state.WhisperUiState
+import dev.herdr.android.voice.WhisperVoiceEngine
 import dev.herdr.core.herdr.AgentStatus
 import dev.herdr.core.herdr.HerdrWorkspace
 import dev.herdr.core.herdr.TerminalRecord
@@ -356,20 +358,36 @@ fun ShortcutsAndRunesDialog(
 }
 
 /**
- * Voice-to-Text Dictation Dialog with live Android SpeechRecognizer,
- * automatic whole-word replacement preview ("herder" -> "herdr"), and transcription history.
+ * Dual-engine Voice-to-Text Dictation Dialog:
+ * - Primary: On-device offline `whisper.cpp` (`libhc_whisper.so`) + foreground AudioRecord PCM capture
+ *   with one-tap GGML model download/import
+ * - Fallback: Android system SpeechRecognizer when no local `.bin` model is loaded yet
+ * - Applies whole-word dictionary replacements ("herder" -> "herdr") + keeps transcription history.
  */
 @Composable
 fun VoiceDictationDialog(
+    whisperState: WhisperUiState,
     replacements: List<DictationReplacement>,
     recentTranscriptions: List<TranscriptionRecord>,
+    onStartWhisperRecord: () -> Boolean,
+    onStopWhisperRecord: ((String) -> Unit) -> Unit,
+    onDownloadWhisperPreset: (WhisperVoiceEngine.ModelPreset) -> Unit,
+    onImportWhisperModel: () -> Unit,
     onCommit: (rawText: String, sendEnter: Boolean) -> Unit,
     onDismiss: () -> Unit,
 ) {
     val context = LocalContext.current
     var rawText by remember { mutableStateOf("") }
-    var listening by remember { mutableStateOf(false) }
-    var statusMsg by remember { mutableStateOf("Tap Start Listening or type to test replacements") }
+    var listeningSystem by remember { mutableStateOf(false) }
+    var statusMsg by remember(whisperState.loadedModelName) {
+        mutableStateOf(
+            if (whisperState.loadedModelName != null) {
+                "whisper.cpp ready (${whisperState.loadedModelName}) — 100% offline"
+            } else {
+                "Download or import a whisper.cpp GGML model, or use Android Speech fallback"
+            }
+        )
+    }
 
     val recognizer = remember {
         if (SpeechRecognizer.isRecognitionAvailable(context)) {
@@ -379,14 +397,14 @@ fun VoiceDictationDialog(
 
     DisposableEffect(recognizer) {
         recognizer?.setRecognitionListener(object : RecognitionListener {
-            override fun onReadyForSpeech(params: Bundle?) { statusMsg = "Listening… speak now"; listening = true }
+            override fun onReadyForSpeech(params: Bundle?) { statusMsg = "Listening (System Speech)…"; listeningSystem = true }
             override fun onBeginningOfSpeech() {}
             override fun onRmsChanged(rmsdB: Float) {}
             override fun onBufferReceived(buffer: ByteArray?) {}
-            override fun onEndOfSpeech() { listening = false; statusMsg = "Processing speech…" }
-            override fun onError(error: Int) { listening = false; statusMsg = "Voice recognizer ready (code $error)" }
+            override fun onEndOfSpeech() { listeningSystem = false; statusMsg = "Processing speech…" }
+            override fun onError(error: Int) { listeningSystem = false; statusMsg = "System speech ready (code $error)" }
             override fun onResults(results: Bundle?) {
-                listening = false
+                listeningSystem = false
                 val spoken = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull().orEmpty()
                 if (spoken.isNotBlank()) rawText = spoken
                 statusMsg = "Captured transcript"
@@ -406,31 +424,92 @@ fun VoiceDictationDialog(
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("🎙 Voice Dictation", fontSize = 15.sp, fontWeight = FontWeight.Bold) },
+        title = { Text("🎙 Voice Dictation (whisper.cpp)", fontSize = 15.sp, fontWeight = FontWeight.Bold) },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
                 Text(statusMsg, fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+
+                // Offline whisper.cpp controls
+                if (whisperState.loadedModelName != null) {
                     Button(
-                        enabled = recognizer != null,
+                        enabled = !whisperState.isTranscribing,
                         onClick = {
-                            if (listening) {
-                                recognizer?.stopListening()
-                                listening = false
+                            if (whisperState.isRecording) {
+                                statusMsg = "Transcribing offline via whisper.cpp…"
+                                onStopWhisperRecord { text ->
+                                    if (text.isNotBlank()) rawText = text
+                                    statusMsg = if (text.isNotBlank()) "Transcribed offline via whisper.cpp" else "No speech detected"
+                                }
+                            } else {
+                                if (onStartWhisperRecord()) statusMsg = "Recording 16kHz PCM for whisper.cpp…"
+                                else statusMsg = "Grant RECORD_AUDIO permission to record"
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(
+                            when {
+                                whisperState.isTranscribing -> "Transcribing…"
+                                whisperState.isRecording -> "■ Stop & Transcribe (whisper.cpp)"
+                                else -> "● Record Offline (whisper.cpp)"
+                            },
+                            fontSize = 12.sp,
+                        )
+                    }
+                } else {
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = MaterialTheme.colorScheme.background,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(modifier = Modifier.padding(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text(
+                                text = if (whisperState.nativeAvailable) "whisper.cpp native engine active — select a GGML model:" else "Import a whisper.cpp GGML model:",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            whisperState.downloadProgress?.let { pct ->
+                                Text("Downloading model… $pct%", fontSize = 11.sp, color = MaterialTheme.colorScheme.primary)
+                            }
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                WhisperVoiceEngine.MODEL_PRESETS.forEach { preset ->
+                                    OutlinedButton(
+                                        enabled = whisperState.downloadProgress == null,
+                                        onClick = { onDownloadWhisperPreset(preset) },
+                                    ) { Text("${preset.id} (${preset.sizeHint})", fontSize = 10.sp) }
+                                }
+                            }
+                            TextButton(onClick = onImportWhisperModel) { Text("Import local .bin model", fontSize = 11.sp) }
+                        }
+                    }
+                }
+
+                // System SpeechRecognizer quick fallback button
+                if (recognizer != null) {
+                    OutlinedButton(
+                        onClick = {
+                            if (listeningSystem) {
+                                recognizer.stopListening()
+                                listeningSystem = false
                             } else {
                                 val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
                                     putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
                                     putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
                                 }
-                                runCatching { recognizer?.startListening(intent) }
+                                runCatching { recognizer.startListening(intent) }
                             }
                         },
-                    ) { Text(if (listening) "Stop" else "Start Listening", fontSize = 12.sp) }
+                    ) { Text(if (listeningSystem) "Stop System Mic" else "Use Android Speech Fallback", fontSize = 11.sp) }
                 }
+
                 OutlinedTextField(
                     value = rawText,
                     onValueChange = { rawText = it },
-                    label = { Text("Raw transcript") },
+                    label = { Text("Transcript") },
                     minLines = 2,
                 )
                 if (previewFinal != rawText.trim() && rawText.isNotBlank()) {

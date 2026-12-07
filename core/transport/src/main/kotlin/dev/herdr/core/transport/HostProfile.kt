@@ -26,6 +26,7 @@ enum class AuthMethod(val displayName: String) {
     SSH_KEY("SSH Key"),
     PASSWORD("Password"),
     KEYBOARD_INTERACTIVE("Keyboard-Interactive / 2FA"),
+    NFC_PIV_SMARTCARD("NFC YubiKey PIV"),
 }
 
 @Serializable

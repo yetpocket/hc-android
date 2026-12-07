@@ -1,9 +1,13 @@
 package dev.herdr.android.state
 
 import android.app.Application
+import android.nfc.Tag
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import dev.herdr.android.notifications.AgentNotificationReceiver
+import dev.herdr.android.security.AppIconManager
+import dev.herdr.android.voice.WhisperVoiceEngine
+import dev.herdr.android.widget.AgentStatusWidgetProvider
 import dev.herdr.core.herdr.AgentChatSession
 import dev.herdr.core.herdr.AgentStatus
 import dev.herdr.core.herdr.ChatMessage
@@ -14,14 +18,18 @@ import dev.herdr.core.herdr.HerdrClient
 import dev.herdr.core.herdr.HerdrDocument
 import dev.herdr.core.herdr.HerdrProtocol
 import dev.herdr.core.herdr.HerdrWorkspace
+import dev.herdr.core.herdr.JsonlSessionReader
 import dev.herdr.core.herdr.PermissionMode
 import dev.herdr.core.herdr.SpaceState
 import dev.herdr.core.herdr.TabState
 import dev.herdr.core.herdr.TerminalRecord
 import dev.herdr.core.terminal.DictationEngine
 import dev.herdr.core.terminal.DictationReplacement
+import dev.herdr.core.terminal.GestureRune
 import dev.herdr.core.terminal.KeyEncoder
+import dev.herdr.core.terminal.SpecialKey
 import dev.herdr.core.terminal.TerminalShortcut
+import dev.herdr.core.terminal.TerminalThemes
 import dev.herdr.core.terminal.TranscriptionRecord
 import dev.herdr.core.terminal.VtEmulator
 import dev.herdr.core.transport.BonjourSshDiscovery
@@ -30,6 +38,9 @@ import dev.herdr.core.transport.EncryptedKeyStore
 import dev.herdr.core.transport.HostProfile
 import dev.herdr.core.transport.HostUriParser
 import dev.herdr.core.transport.KnownHostPin
+import dev.herdr.core.transport.MoshUdpClient
+import dev.herdr.core.transport.NetworkRoamingMonitor
+import dev.herdr.core.transport.PivSmartCardManager
 import dev.herdr.core.transport.RemoteFileEntry
 import dev.herdr.core.transport.RemoteSessionCandidate
 import dev.herdr.core.transport.SshConnection
@@ -38,6 +49,7 @@ import dev.herdr.core.transport.SshKeyRecord
 import dev.herdr.core.transport.TransportMode
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -46,6 +58,7 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.File
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 
@@ -69,6 +82,13 @@ sealed class ConnectionStatus {
     data class Error(val hostName: String, val message: String) : ConnectionStatus()
 }
 
+data class AgentSignApprovalRequest(
+    val id: String,
+    val remoteHost: String,
+    val keyFingerprint: String,
+    val onDecision: (approved: Boolean) -> Unit,
+)
+
 data class HostGatewayState(
     val diffFiles: List<DiffParser.FileDiff> = emptyList(),
     val diffLoading: Boolean = false,
@@ -83,20 +103,36 @@ data class HostGatewayState(
     val remoteSessions: List<RemoteSessionCandidate> = emptyList(),
 )
 
+data class WhisperUiState(
+    val nativeAvailable: Boolean = false,
+    val systemInfo: String = "",
+    val localModels: List<String> = emptyList(),
+    val loadedModelName: String? = null,
+    val downloadProgress: Int? = null,
+    val isRecording: Boolean = false,
+    val isTranscribing: Boolean = false,
+)
+
 data class HcUiState(
     val destination: AppDestination = AppDestination.WORKSPACE,
     val viewportMode: ViewportMode = ViewportMode.TERMINAL,
     val connectionStatus: ConnectionStatus = ConnectionStatus.Demo,
+    val moshTelemetry: MoshUdpClient.Telemetry? = null,
     val workspace: HerdrWorkspace = HerdrWorkspace(),
     val chatSessions: Map<String, AgentChatSession> = emptyMap(),
     val terminalRevision: Long = 0L,
     val observeOnly: Boolean = false,
     val rightClickArmed: Boolean = false,
+    val isAppLocked: Boolean = false,
     val hosts: List<HostProfile> = emptyList(),
     val sshKeys: List<SshKeyRecord> = emptyList(),
     val knownHosts: List<KnownHostPin> = emptyList(),
     val bonjourServers: List<DiscoveredSshServer> = emptyList(),
     val isScanningLan: Boolean = false,
+    val pivAwaitingTap: Boolean = false,
+    val lastPivCard: PivSmartCardManager.PivCardInfo? = null,
+    val pendingAgentSign: AgentSignApprovalRequest? = null,
+    val whisper: WhisperUiState = WhisperUiState(),
     val gateway: HostGatewayState = HostGatewayState(),
     val toastMessage: String? = null,
     val showCommandPalette: Boolean = false,
@@ -104,6 +140,7 @@ data class HcUiState(
     val showDictationSheet: Boolean = false,
     val showCopyScreenSheet: Boolean = false,
     val showMultiplexerSheet: Boolean = false,
+    val showRuneDrawOverlay: Boolean = false,
 )
 
 class AppController(application: Application) : AndroidViewModel(application) {
@@ -111,6 +148,7 @@ class AppController(application: Application) : AndroidViewModel(application) {
     private val settingsRepo = AppSettingsRepository(application)
     private val keyStore = EncryptedKeyStore(application)
     private val bonjour = BonjourSshDiscovery(application)
+    val whisperEngine = WhisperVoiceEngine(application)
 
     val settings: StateFlow<AppSettings> = settingsRepo.settingsFlow.stateIn(
         scope = viewModelScope,
@@ -130,8 +168,16 @@ class AppController(application: Application) : AndroidViewModel(application) {
     private var herdrClient: HerdrClient? = null
     private var herdrStreamHandle: SshConnection.StreamHandle? = null
     private var directShellHandle: SshConnection.StreamHandle? = null
+    private var moshClient: MoshUdpClient? = null
+    private var moshTelemetryJob: Job? = null
+    private var activeHostProfile: HostProfile? = null
     private var eventsJob: Job? = null
     private var lanScanJob: Job? = null
+    private var reconnectJob: Job? = null
+
+    private val roamingMonitor = NetworkRoamingMonitor(application) { summary ->
+        handleNetworkTransition(summary)
+    }
 
     private var demoSeed: DemoWorkspaceEngine.DemoSeed = DemoWorkspaceEngine.createSeed()
     private val localIdCounter = java.util.concurrent.atomic.AtomicInteger(100)
@@ -139,8 +185,54 @@ class AppController(application: Application) : AndroidViewModel(application) {
     init {
         loadVault()
         loadDemoWorkspace()
+        refreshWhisperState()
+        roamingMonitor.start()
+
         AgentNotificationReceiver.onQuickAction = { address, approve ->
             approveOrDenyAgent(address, approve)
+        }
+
+        // Enforce biometric lock on startup if enabled
+        viewModelScope.launch {
+            settings.collect { s ->
+                if (s.biometricLockEnabled && _ui.value.terminalRevision <= 1L && !_ui.value.isAppLocked) {
+                    _ui.update { it.copy(isAppLocked = true) }
+                }
+                if (s.whisperModelPath.isNotBlank() && whisperEngine.loadedModelPath != s.whisperModelPath) {
+                    val f = File(s.whisperModelPath)
+                    if (f.exists()) {
+                        whisperEngine.loadModel(f)
+                        refreshWhisperState()
+                    }
+                }
+            }
+        }
+    }
+
+    fun unlockApp() {
+        _ui.update { it.copy(isAppLocked = false) }
+    }
+
+    private fun handleNetworkTransition(summary: String) {
+        val mosh = moshClient
+        if (mosh != null) {
+            // True Mosh SSP seamless roaming: rebind UDP socket immediately with zero session drop!
+            mosh.notifyNetworkChanged()
+            toast("Mosh roamed seamlessly ($summary)")
+            return
+        }
+        // Auto-reconnect SSH / Herdr / ET / tmux after brief debounce when link changes
+        val host = activeHostProfile ?: return
+        if (host.transport == TransportMode.DEMO_LOCAL) return
+        if (summary == "network-lost") return
+        val currentlyBroken = herdrProtocol?.connected?.value == false || sshConnection?.isConnected == false
+        if (currentlyBroken) {
+            reconnectJob?.cancel()
+            reconnectJob = viewModelScope.launch {
+                delay(1200L)
+                toast("Network changed ($summary) — reconnecting ${host.name}…")
+                connectHost(host)
+            }
         }
     }
 
@@ -180,7 +272,9 @@ class AppController(application: Application) : AndroidViewModel(application) {
 
     fun loadDemoWorkspace() {
         disconnectTransportOnly()
+        activeHostProfile = null
         demoSeed = DemoWorkspaceEngine.createSeed()
+        emulators.values.forEach { it.close() }
         emulators.clear()
         emulators.putAll(demoSeed.emulators)
         val diffs = DiffParser.parseUnifiedDiff(demoSeed.sampleDiff)
@@ -188,6 +282,7 @@ class AppController(application: Application) : AndroidViewModel(application) {
         _ui.update {
             it.copy(
                 connectionStatus = ConnectionStatus.Demo,
+                moshTelemetry = null,
                 workspace = demoSeed.workspace,
                 chatSessions = demoSeed.chatSessions,
                 gateway = it.gateway.copy(
@@ -201,6 +296,7 @@ class AppController(application: Application) : AndroidViewModel(application) {
                 destination = AppDestination.WORKSPACE,
             )
         }
+        pushHomeWidgetUpdate()
     }
 
     fun emulatorFor(address: String): VtEmulator =
@@ -221,12 +317,13 @@ class AppController(application: Application) : AndroidViewModel(application) {
                                 )
                             )
                         }
+                        pushHomeWidgetUpdate()
                     }
                 )
             }
         }
 
-    // ---- Connection & Multi-Transport --------------------------------------
+    // ---- Connection & Multi-Transport (including True Mosh UDP SSP!) -------
 
     fun connectHost(host: HostProfile) {
         if (host.transport == TransportMode.DEMO_LOCAL) {
@@ -236,9 +333,11 @@ class AppController(application: Application) : AndroidViewModel(application) {
         }
         viewModelScope.launch {
             disconnectTransportOnly()
+            activeHostProfile = host
             _ui.update {
                 it.copy(
                     connectionStatus = ConnectionStatus.Connecting(host.name, "Connecting via ${host.transport.displayName}…"),
+                    moshTelemetry = null,
                     destination = AppDestination.WORKSPACE,
                 )
             }
@@ -274,18 +373,10 @@ class AppController(application: Application) : AndroidViewModel(application) {
                         }
                         attachDirectShell(conn, host, tmuxCmd, "SSH + tmux")
                     }
-                    TransportMode.MOSH -> {
-                        val moshBootstrap = conn.bootstrapMosh()
-                        val detail = if (moshBootstrap != null) {
-                            "Mosh bootstrapped (UDP :${moshBootstrap.port}) · active SSH bridge"
-                        } else {
-                            "mosh-server not found · fell back to SSH shell"
-                        }
-                        attachDirectShell(conn, host, null, detail)
-                    }
+                    TransportMode.MOSH -> attachMoshSsp(conn, host)
                     TransportMode.ETERNAL_TERMINAL -> {
                         val hasEt = conn.checkEternalTerminal()
-                        val detail = if (hasEt) "ET detected on host · active SSH bridge" else "SSH shell"
+                        val detail = if (hasEt) "Eternal Terminal · auto-reconnect active" else "SSH shell (etterminal missing)"
                         attachDirectShell(conn, host, null, detail)
                     }
                     TransportMode.SSH_SHELL -> attachDirectShell(conn, host, null, "SSH PTY")
@@ -294,6 +385,7 @@ class AppController(application: Application) : AndroidViewModel(application) {
                 updateHostLastConnected(host.id)
                 refreshDiff()
                 refreshFiles("~")
+                pushHomeWidgetUpdate()
             } catch (t: Throwable) {
                 disconnectTransportOnly()
                 _ui.update {
@@ -302,6 +394,76 @@ class AppController(application: Application) : AndroidViewModel(application) {
                         toastMessage = "Connection failed: ${t.message}",
                     )
                 }
+            }
+        }
+    }
+
+    /**
+     * Real Mosh SSP connection:
+     * 1. Bootstraps `mosh-server` over SSH to get UDP port & 22-char AES-128-OCB3 key.
+     * 2. Starts native UDP [MoshUdpClient] with AES-128-OCB3 + Protocol v2 Protobuf + zlib + roaming.
+     * 3. Streams terminal bytes directly into `libghostty.so` (`VtEmulator`) and surfaces live SRTT/roam telemetry.
+     */
+    private suspend fun attachMoshSsp(conn: SshConnection, host: HostProfile) {
+        val bootstrap = conn.bootstrapMosh()
+        if (bootstrap == null) {
+            toast("mosh-server not installed on ${host.host}; falling back to SSH shell")
+            attachDirectShell(conn, host, null, "SSH fallback (mosh-server not found)")
+            return
+        }
+        val addr = "mosh-0"
+        emulators.values.forEach { it.close() }
+        emulators.clear()
+        val emu = emulatorFor(addr)
+
+        val client = MoshUdpClient(
+            host = bootstrap.host,
+            port = bootstrap.port,
+            base64Key22 = bootstrap.key,
+            onHostBytes = { bytes ->
+                emu.feed(bytes)
+                bumpTerminalRevision()
+            },
+            onHostResize = { w, h ->
+                emu.resize(w, h)
+                bumpTerminalRevision()
+            },
+        )
+        moshClient = client
+        client.start()
+        client.sendResize(emu.cols, emu.rows)
+
+        val term = TerminalRecord(
+            address = addr,
+            state = "live",
+            title = "${host.name} · Mosh SSP",
+            command = "mosh-server :${bootstrap.port}",
+        )
+        val space = SpaceState(
+            id = "sp-mosh",
+            name = host.name,
+            folder = "~",
+            tabs = listOf(
+                TabState(
+                    id = "tb-mosh",
+                    name = "mosh",
+                    root = HerdrDocument.LayoutNode.Leaf(HerdrDocument.Pane("p-mosh", addr, name = "mosh:${bootstrap.port}")),
+                    focusedPaneId = "p-mosh",
+                )
+            ),
+            activeTabId = "tb-mosh",
+        )
+        _ui.update {
+            it.copy(
+                connectionStatus = ConnectionStatus.Connected(host, "Mosh SSP UDP :${bootstrap.port} (OCB3 roaming)"),
+                workspace = HerdrWorkspace(spaces = listOf(space), activeSpaceId = space.id, terminals = mapOf(addr to term)),
+                terminalRevision = it.terminalRevision + 1,
+            )
+        }
+
+        moshTelemetryJob = viewModelScope.launch {
+            client.telemetry.collect { t ->
+                _ui.update { cur -> cur.copy(moshTelemetry = t) }
             }
         }
     }
@@ -330,6 +492,7 @@ class AppController(application: Application) : AndroidViewModel(application) {
             machines = machines,
             docVersions = mapOf("local" to docRes.version),
         )
+        emulators.values.forEach { it.close() }
         emulators.clear()
         _ui.update {
             it.copy(
@@ -342,10 +505,8 @@ class AppController(application: Application) : AndroidViewModel(application) {
             )
         }
 
-        // Attach focused terminal stream immediately
         workspace.focusedTerminalAddress()?.let { ensureAttached(it) }
 
-        // Subscribe to incremental live events
         eventsJob = viewModelScope.launch(Dispatchers.IO) {
             for (ev in eventCh) {
                 when (ev) {
@@ -355,6 +516,7 @@ class AppController(application: Application) : AndroidViewModel(application) {
                             val updatedTerms = eventLines.currentTerminals()
                             notifyUrgentAgents(_ui.value.workspace.terminals, updatedTerms)
                             _ui.update { cur -> cur.copy(workspace = cur.workspace.copy(terminals = updatedTerms)) }
+                            pushHomeWidgetUpdate()
                         }
                         if (delta.docsChanged) {
                             runCatching {
@@ -394,6 +556,7 @@ class AppController(application: Application) : AndroidViewModel(application) {
         val addr = "ssh-0"
         val handle = conn.openInteractiveShell(cols = 80, rows = 28, initialCommand = initialCommand)
         directShellHandle = handle
+        emulators.values.forEach { it.close() }
         emulators.clear()
         val emu = emulatorFor(addr)
         val term = TerminalRecord(address = addr, state = "live", title = host.name, command = initialCommand ?: "shell")
@@ -439,7 +602,6 @@ class AppController(application: Application) : AndroidViewModel(application) {
     ): List<SpaceState> {
         val fromDoc = HerdrWorkspace.fromDocument(doc, null, _ui.value.workspace)
         if (fromDoc.isNotEmpty()) return fromDoc
-        // Fallback: synthesize a default space from live terminals if doc is empty
         val live = terminals.values.filter { it.isLive }
         if (live.isEmpty()) return emptyList()
         val tabs = live.mapIndexed { idx, t ->
@@ -493,6 +655,12 @@ class AppController(application: Application) : AndroidViewModel(application) {
     }
 
     private fun disconnectTransportOnly() {
+        reconnectJob?.cancel()
+        reconnectJob = null
+        moshTelemetryJob?.cancel()
+        moshTelemetryJob = null
+        runCatching { moshClient?.close() }
+        moshClient = null
         eventsJob?.cancel()
         eventsJob = null
         attachJobs.values.forEach { it.cancel() }
@@ -513,6 +681,10 @@ class AppController(application: Application) : AndroidViewModel(application) {
 
     fun sendTerminalBytes(bytes: ByteArray, address: String? = _ui.value.workspace.focusedTerminalAddress()) {
         if (bytes.isEmpty() || address == null) return
+        moshClient?.let { mosh ->
+            mosh.sendKeystrokes(bytes)
+            return
+        }
         val client = herdrClient
         if (client != null) {
             val ch = attachedChannels[address]
@@ -535,12 +707,9 @@ class AppController(application: Application) : AndroidViewModel(application) {
             }
             return
         }
-        // Demo workspace local echo & interactive simulation
         val emu = emulatorFor(address)
         val newStatus = DemoWorkspaceEngine.handleDemoInput(address, bytes.decodeToString(), emu)
-        if (newStatus != null) {
-            updateDemoAgentStatus(address, newStatus)
-        }
+        if (newStatus != null) updateDemoAgentStatus(address, newStatus)
         bumpTerminalRevision()
     }
 
@@ -551,6 +720,7 @@ class AppController(application: Application) : AndroidViewModel(application) {
     fun onTerminalGridResized(address: String, cols: Int, rows: Int) {
         val emu = emulatorFor(address)
         emu.resize(cols, rows)
+        moshClient?.sendResize(cols, rows)
         val client = herdrClient
         val ch = attachedChannels[address]
         if (client != null && ch != null && !_ui.value.observeOnly) {
@@ -573,30 +743,19 @@ class AppController(application: Application) : AndroidViewModel(application) {
         ensureAttached(addr)
     }
 
-    fun toggleRightClickArmed() {
-        _ui.update { it.copy(rightClickArmed = !it.rightClickArmed) }
-    }
-
-    fun consumeRightClickArmed() {
-        if (_ui.value.rightClickArmed) _ui.update { it.copy(rightClickArmed = false) }
-    }
+    fun toggleRightClickArmed() = _ui.update { it.copy(rightClickArmed = !it.rightClickArmed) }
+    fun consumeRightClickArmed() { if (_ui.value.rightClickArmed) _ui.update { it.copy(rightClickArmed = false) } }
 
     // ---- Herdr Workspace & Agent Actions -----------------------------------
 
     fun selectSpace(spaceId: String) {
         _ui.update { it.copy(workspace = it.workspace.selectSpace(spaceId), destination = AppDestination.WORKSPACE) }
-        _ui.value.workspace.focusedTerminalAddress()?.let {
-            ensureAttached(it)
-            markTerminalSeen(it)
-        }
+        _ui.value.workspace.focusedTerminalAddress()?.let { ensureAttached(it); markTerminalSeen(it) }
     }
 
     fun selectTab(tabId: String) {
         _ui.update { it.copy(workspace = it.workspace.selectTab(tabId), destination = AppDestination.WORKSPACE) }
-        _ui.value.workspace.focusedTerminalAddress()?.let {
-            ensureAttached(it)
-            markTerminalSeen(it)
-        }
+        _ui.value.workspace.focusedTerminalAddress()?.let { ensureAttached(it); markTerminalSeen(it) }
     }
 
     fun focusTerminal(address: String) {
@@ -605,13 +764,8 @@ class AppController(application: Application) : AndroidViewModel(application) {
         markTerminalSeen(address)
     }
 
-    fun closePeek() {
-        _ui.update { it.copy(workspace = it.workspace.copy(peekTerminalAddress = null)) }
-    }
-
-    fun togglePaneZoom(paneId: String? = null) {
-        _ui.update { it.copy(workspace = it.workspace.toggleZoom(paneId)) }
-    }
+    fun closePeek() = _ui.update { it.copy(workspace = it.workspace.copy(peekTerminalAddress = null)) }
+    fun togglePaneZoom(paneId: String? = null) = _ui.update { it.copy(workspace = it.workspace.toggleZoom(paneId)) }
 
     fun splitFocusedPane(axis: HerdrDocument.Axis) {
         viewModelScope.launch {
@@ -619,24 +773,16 @@ class AppController(application: Application) : AndroidViewModel(application) {
             val paneId = "p-${localIdCounter.incrementAndGet()}"
             val splitId = "s-${localIdCounter.incrementAndGet()}"
             val addr = if (herdrClient != null) {
-                runCatching {
-                    herdrClient!!.terminalRun(cwd = activeSpace.folder, onMachine = activeSpace.machine).address
-                }.getOrElse { return@launch }
+                runCatching { herdrClient!!.terminalRun(cwd = activeSpace.folder, onMachine = activeSpace.machine).address }.getOrElse { return@launch }
             } else {
                 val id = "t${localIdCounter.incrementAndGet()}"
                 emulatorFor(id).feedText("dev@herdr:${activeSpace.folder}$ ")
                 _ui.update { cur ->
-                    cur.copy(
-                        workspace = cur.workspace.copy(
-                            terminals = cur.workspace.terminals + (id to TerminalRecord(id, "live", cwd = activeSpace.folder, title = "shell"))
-                        )
-                    )
+                    cur.copy(workspace = cur.workspace.copy(terminals = cur.workspace.terminals + (id to TerminalRecord(id, "live", cwd = activeSpace.folder, title = "shell"))))
                 }
                 id
             }
-            _ui.update { cur ->
-                cur.copy(workspace = cur.workspace.splitFocusedPane(axis, addr, paneId, splitId))
-            }
+            _ui.update { cur -> cur.copy(workspace = cur.workspace.splitFocusedPane(axis, addr, paneId, splitId)) }
             ensureAttached(addr)
             syncDocIfConnected(activeSpace.machine)
         }
@@ -648,31 +794,18 @@ class AppController(application: Application) : AndroidViewModel(application) {
             val tabId = "tb-${localIdCounter.incrementAndGet()}"
             val paneId = "p-${localIdCounter.incrementAndGet()}"
             val addr = if (herdrClient != null) {
-                runCatching {
-                    herdrClient!!.terminalRun(line = command, cwd = space.folder, onMachine = space.machine).address
-                }.getOrElse { return@launch }
+                runCatching { herdrClient!!.terminalRun(line = command, cwd = space.folder, onMachine = space.machine).address }.getOrElse { return@launch }
             } else {
                 val id = "t${localIdCounter.incrementAndGet()}"
                 emulatorFor(id).feedText("dev@herdr:${space.folder}$ ${command.orEmpty()}\r\n$ ")
                 _ui.update { cur ->
-                    cur.copy(
-                        workspace = cur.workspace.copy(
-                            terminals = cur.workspace.terminals + (id to TerminalRecord(id, "live", cwd = space.folder, title = name.ifBlank { command ?: "shell" }))
-                        )
-                    )
+                    cur.copy(workspace = cur.workspace.copy(terminals = cur.workspace.terminals + (id to TerminalRecord(id, "live", cwd = space.folder, title = name.ifBlank { command ?: "shell" }))))
                 }
                 id
             }
-            val newTab = TabState(
-                id = tabId,
-                name = name,
-                root = HerdrDocument.LayoutNode.Leaf(HerdrDocument.Pane(paneId, addr)),
-                focusedPaneId = paneId,
-            )
+            val newTab = TabState(tabId, name, HerdrDocument.LayoutNode.Leaf(HerdrDocument.Pane(paneId, addr)), paneId)
             _ui.update { cur ->
-                val updatedSpaces = cur.workspace.spaces.map { s ->
-                    if (s.id == space.id) s.copy(tabs = s.tabs + newTab, activeTabId = tabId) else s
-                }
+                val updatedSpaces = cur.workspace.spaces.map { s -> if (s.id == space.id) s.copy(tabs = s.tabs + newTab, activeTabId = tabId) else s }
                 cur.copy(workspace = cur.workspace.copy(spaces = updatedSpaces, activeSpaceId = space.id))
             }
             ensureAttached(addr)
@@ -691,19 +824,13 @@ class AppController(application: Application) : AndroidViewModel(application) {
                 val id = HerdrDocument.qualify("t${localIdCounter.incrementAndGet()}", machine)
                 emulatorFor(id).feedText("dev@herdr:$folder$ ")
                 _ui.update { cur ->
-                    cur.copy(
-                        workspace = cur.workspace.copy(
-                            terminals = cur.workspace.terminals + (id to TerminalRecord(id, "live", cwd = folder, machine = machine, title = "shell"))
-                        )
-                    )
+                    cur.copy(workspace = cur.workspace.copy(terminals = cur.workspace.terminals + (id to TerminalRecord(id, "live", cwd = folder, machine = machine, title = "shell"))))
                 }
                 id
             }
             val tab = TabState(tabId, "", HerdrDocument.LayoutNode.Leaf(HerdrDocument.Pane(paneId, addr)), paneId)
             val space = SpaceState(spaceId, name, folder, machine = machine, tabs = listOf(tab), activeTabId = tabId)
-            _ui.update { cur ->
-                cur.copy(workspace = cur.workspace.copy(spaces = cur.workspace.spaces + space, activeSpaceId = spaceId))
-            }
+            _ui.update { cur -> cur.copy(workspace = cur.workspace.copy(spaces = cur.workspace.spaces + space, activeSpaceId = spaceId)) }
             ensureAttached(addr)
             syncDocIfConnected(machine)
         }
@@ -715,27 +842,17 @@ class AppController(application: Application) : AndroidViewModel(application) {
         syncDocIfConnected(spaceMachine)
     }
 
-    fun settleTab(tabId: String) {
-        _ui.update { it.copy(workspace = it.workspace.settleTab(tabId)) }
-    }
-
     fun killTerminal(address: String) {
-        viewModelScope.launch(Dispatchers.IO) {
-            runCatching { herdrClient?.terminalKill(address) }
-        }
-        _ui.update { cur ->
-            val nextTerms = cur.workspace.terminals - address
-            cur.copy(workspace = cur.workspace.copy(terminals = nextTerms))
-        }
+        viewModelScope.launch(Dispatchers.IO) { runCatching { herdrClient?.terminalKill(address) } }
+        _ui.update { cur -> cur.copy(workspace = cur.workspace.copy(terminals = cur.workspace.terminals - address)) }
+        pushHomeWidgetUpdate()
         toast("Closed $address")
     }
 
     fun setTaskGoal(address: String, goal: String) {
         val trimmed = goal.trim()
         viewModelScope.launch(Dispatchers.IO) {
-            runCatching {
-                herdrClient?.terminalLabel(address, mapOf("herdr.note.goal" to trimmed.ifEmpty { null }, "hctui.goal" to trimmed.ifEmpty { null }))
-            }
+            runCatching { herdrClient?.terminalLabel(address, mapOf("herdr.note.goal" to trimmed.ifEmpty { null }, "hctui.goal" to trimmed.ifEmpty { null })) }
         }
         _ui.update { cur ->
             val t = cur.workspace.terminals[address] ?: return@update cur
@@ -764,9 +881,9 @@ class AppController(application: Application) : AndroidViewModel(application) {
             runCatching { herdrClient?.terminalLabel(address, mapOf("herdr.seen" to t.turn.toString())) }
         }
         _ui.update { cur ->
-            val nextLabels = t.labels + ("herdr.seen" to t.turn.toString())
-            cur.copy(workspace = cur.workspace.copy(terminals = cur.workspace.terminals + (address to t.copy(labels = nextLabels))))
+            cur.copy(workspace = cur.workspace.copy(terminals = cur.workspace.terminals + (address to t.copy(labels = t.labels + ("herdr.seen" to t.turn.toString())))))
         }
+        pushHomeWidgetUpdate()
     }
 
     fun cycleTab(delta: Int) {
@@ -774,8 +891,7 @@ class AppController(application: Application) : AndroidViewModel(application) {
         val open = space.tabs.filter { it.settledAtMs == null }
         if (open.size <= 1) return
         val idx = open.indexOfFirst { it.id == space.activeTabId }.coerceAtLeast(0)
-        val next = open[(idx + delta + open.size) % open.size]
-        selectTab(next.id)
+        selectTab(open[(idx + delta + open.size) % open.size].id)
     }
 
     private fun syncDocIfConnected(machine: String?) {
@@ -786,17 +902,43 @@ class AppController(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch(Dispatchers.IO) {
             runCatching {
                 val nextVer = client.docSet(doc, version, onMachine = machine)
-                _ui.update { cur ->
-                    cur.copy(workspace = cur.workspace.copy(docVersions = cur.workspace.docVersions + (key to nextVer)))
-                }
+                _ui.update { cur -> cur.copy(workspace = cur.workspace.copy(docVersions = cur.workspace.docVersions + (key to nextVer))) }
             }
         }
     }
 
-    // ---- Dual-Mode Chat View & Approvals -----------------------------------
+    // ---- Chat View, Remote JSONL Session Reader & Approvals ----------------
 
     fun setViewportMode(mode: ViewportMode) {
         _ui.update { it.copy(viewportMode = mode) }
+        if (mode == ViewportMode.CHAT) {
+            _ui.value.workspace.focusedTerminalAddress()?.let { syncRemoteChatJsonl(it) }
+        }
+    }
+
+    fun syncRemoteChatJsonl(address: String) {
+        if (herdrClient == null && sshConnection == null) return
+        val cwd = _ui.value.workspace.terminals[address]?.cwd?.ifBlank { _ui.value.workspace.activeSpace()?.folder } ?: "."
+        val machine = _ui.value.workspace.terminals[address]?.machine
+        val agentApp = _ui.value.workspace.terminals[address]?.agentApp ?: "claude-code"
+        viewModelScope.launch {
+            val cmd = JsonlSessionReader.buildLocateLatestJsonlCommand(cwd)
+            val rawJsonl = runCatching {
+                herdrClient?.machineExec(cmd, cwd = cwd, onMachine = machine)?.stdout
+                    ?: sshConnection?.execCommand(cmd)?.stdout
+                    ?: ""
+            }.getOrDefault("")
+            val parsed = JsonlSessionReader.parseJsonlTranscript(
+                address = address,
+                jsonl = rawJsonl,
+                agentApp = agentApp,
+                existing = _ui.value.chatSessions[address],
+            )
+            if (parsed != null) {
+                _ui.update { cur -> cur.copy(chatSessions = cur.chatSessions + (address to parsed)) }
+                toast("Synced ${parsed.messages.size} JSONL messages")
+            }
+        }
     }
 
     fun currentChatSession(address: String): AgentChatSession {
@@ -819,28 +961,17 @@ class AppController(application: Application) : AndroidViewModel(application) {
             }
         }.trim()
         if (fullPayload.isEmpty()) return
-
         sendTerminalText(fullPayload + "\r", address)
         _ui.update { cur ->
             val existing = cur.chatSessions[address] ?: currentChatSession(address)
-            val userMsg = ChatMessage(
-                id = UUID.randomUUID().toString(),
-                role = ChatRole.USER,
-                text = text.trim(),
-                attachments = attachments,
-            )
-            val updated = existing.copy(messages = existing.messages + userMsg)
-            cur.copy(chatSessions = cur.chatSessions + (address to updated))
+            val userMsg = ChatMessage(UUID.randomUUID().toString(), ChatRole.USER, text.trim(), attachments = attachments)
+            cur.copy(chatSessions = cur.chatSessions + (address to existing.copy(messages = existing.messages + userMsg)))
         }
     }
 
     fun approveOrDenyAgent(address: String, approve: Boolean) {
         val session = _ui.value.chatSessions[address]
-        val payload = if (approve) {
-            session?.pendingApproval?.approvePayload ?: "y\r"
-        } else {
-            session?.pendingApproval?.denyPayload ?: "n\r"
-        }
+        val payload = if (approve) session?.pendingApproval?.approvePayload ?: "y\r" else session?.pendingApproval?.denyPayload ?: "n\r"
         sendTerminalText(payload, address)
         _ui.update { cur ->
             val nextSession = (cur.chatSessions[address] ?: currentChatSession(address)).copy(
@@ -856,11 +987,11 @@ class AppController(application: Application) : AndroidViewModel(application) {
                 toastMessage = if (approve) "Approved $address" else "Denied $address",
             )
         }
+        pushHomeWidgetUpdate()
     }
 
     fun setPermissionMode(address: String, mode: PermissionMode) {
-        // Send Shift+Tab to cycle Claude Code permission mode when live
-        sendTerminalBytes(KeyEncoder.encodeSpecialKey(dev.herdr.core.terminal.SpecialKey.SHIFT_TAB), address)
+        sendTerminalBytes(KeyEncoder.encodeSpecialKey(SpecialKey.SHIFT_TAB), address)
         _ui.update { cur ->
             val existing = cur.chatSessions[address] ?: currentChatSession(address)
             cur.copy(chatSessions = cur.chatSessions + (address to existing.copy(permissionMode = mode)))
@@ -885,12 +1016,10 @@ class AppController(application: Application) : AndroidViewModel(application) {
                 chatSessions = if (nextChat != null) cur.chatSessions + (address to nextChat) else cur.chatSessions,
             )
         }
+        pushHomeWidgetUpdate()
     }
 
-    private fun notifyUrgentAgents(
-        oldTerms: Map<String, TerminalRecord>,
-        newTerms: Map<String, TerminalRecord>,
-    ) {
+    private fun notifyUrgentAgents(oldTerms: Map<String, TerminalRecord>, newTerms: Map<String, TerminalRecord>) {
         val ctx = getApplication<Application>()
         for ((addr, rec) in newTerms) {
             val prevStatus = oldTerms[addr]?.effectiveStatus()
@@ -905,6 +1034,161 @@ class AppController(application: Application) : AndroidViewModel(application) {
                 )
             }
         }
+    }
+
+    private fun pushHomeWidgetUpdate() {
+        val ws = _ui.value.workspace
+        val agents = ws.sortedAgents()
+        val blocked = agents.count { it.effectiveStatus() == AgentStatus.BLOCKED }
+        val working = agents.count { it.effectiveStatus() == AgentStatus.WORKING }
+        val done = agents.count { it.effectiveStatus() == AgentStatus.DONE }
+        val hostLabel = when (val st = _ui.value.connectionStatus) {
+            is ConnectionStatus.Connected -> st.host.name
+            is ConnectionStatus.Connecting -> st.hostName
+            is ConnectionStatus.Demo -> "Demo"
+            is ConnectionStatus.Error -> "Offline"
+        }
+        AgentStatusWidgetProvider.pushUpdate(getApplication(), hostLabel, blocked, working, done)
+    }
+
+    // ---- NFC YubiKey PIV & SSH Agent Sign Approval -------------------------
+
+    fun setPivAwaitingTap(awaiting: Boolean) {
+        _ui.update { it.copy(pivAwaitingTap = awaiting) }
+    }
+
+    fun onNfcTagDiscovered(tag: Tag) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val res = PivSmartCardManager.readCardSlot(tag, PivSmartCardManager.PivSlot.AUTH_9A)
+            res.onSuccess { info ->
+                _ui.update {
+                    it.copy(
+                        pivAwaitingTap = false,
+                        lastPivCard = info,
+                        toastMessage = "NFC PIV read: ${info.algorithm} (${info.fingerprintSha256.take(18)}…)",
+                    )
+                }
+            }.onFailure { err ->
+                _ui.update { it.copy(pivAwaitingTap = false, toastMessage = "NFC PIV error: ${err.message}") }
+            }
+        }
+    }
+
+    fun resolvePendingAgentSign(approved: Boolean) {
+        val req = _ui.value.pendingAgentSign ?: return
+        _ui.update { it.copy(pendingAgentSign = null) }
+        req.onDecision(approved)
+    }
+
+    // ---- Native whisper.cpp Voice Engine -----------------------------------
+
+    fun refreshWhisperState() {
+        val models = whisperEngine.listLocalModels().map { it.name }
+        val loaded = whisperEngine.loadedModelPath?.substringAfterLast('/')
+        _ui.update {
+            it.copy(
+                whisper = it.whisper.copy(
+                    nativeAvailable = whisperEngine.isNativeAvailable,
+                    systemInfo = whisperEngine.nativeSystemInfo(),
+                    localModels = models,
+                    loadedModelName = loaded,
+                    isRecording = whisperEngine.isRecording,
+                )
+            )
+        }
+    }
+
+    fun downloadWhisperPreset(preset: WhisperVoiceEngine.ModelPreset) {
+        viewModelScope.launch {
+            _ui.update { it.copy(whisper = it.whisper.copy(downloadProgress = 0)) }
+            val res = whisperEngine.downloadPreset(preset) { pct ->
+                _ui.update { it.copy(whisper = it.whisper.copy(downloadProgress = pct)) }
+            }
+            res.onSuccess { file ->
+                whisperEngine.loadModel(file)
+                updateSettings { it.copy(whisperModelPath = file.absolutePath) }
+                _ui.update { it.copy(whisper = it.whisper.copy(downloadProgress = null), toastMessage = "Loaded ${preset.label}") }
+                refreshWhisperState()
+            }.onFailure { err ->
+                _ui.update { it.copy(whisper = it.whisper.copy(downloadProgress = null), toastMessage = "Download failed: ${err.message}") }
+            }
+        }
+    }
+
+    fun importWhisperModelFile(fileName: String, bytes: ByteArray) {
+        viewModelScope.launch {
+            val file = whisperEngine.importModelBytes(fileName, bytes)
+            val loaded = whisperEngine.loadModel(file)
+            if (loaded) {
+                updateSettings { it.copy(whisperModelPath = file.absolutePath) }
+                toast("Loaded whisper.cpp model: ${file.name}")
+            } else {
+                toast("Saved ${file.name} (failed to init model)")
+            }
+            refreshWhisperState()
+        }
+    }
+
+    fun startWhisperRecording(): Boolean {
+        val ok = whisperEngine.startRecording()
+        refreshWhisperState()
+        return ok
+    }
+
+    fun stopWhisperAndTranscribe(onTranscript: (String) -> Unit) {
+        viewModelScope.launch {
+            _ui.update { it.copy(whisper = it.whisper.copy(isRecording = false, isTranscribing = true)) }
+            val text = whisperEngine.stopAndTranscribe(settings.value.whisperLanguage)
+            _ui.update { it.copy(whisper = it.whisper.copy(isTranscribing = false)) }
+            refreshWhisperState()
+            onTranscript(text)
+        }
+    }
+
+    // ---- Custom Fonts, Custom Themes, Gesture Runes, App Icons -------------
+
+    fun importCustomFont(fileName: String, bytes: ByteArray) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val dir = File(getApplication<Application>().filesDir, "fonts").apply { mkdirs() }
+            val target = File(dir, fileName.substringAfterLast('/').ifBlank { "custom.ttf" })
+            target.writeBytes(bytes)
+            updateSettings { it.copy(customFontPath = target.absolutePath) }
+            toast("Imported font ${target.name}")
+        }
+    }
+
+    fun importThemeFromJson(rawJson: String): Boolean {
+        val parsed = TerminalThemes.parseThemeJson(rawJson) ?: return false
+        updateSettings { s ->
+            val updated = s.customThemes.filterNot { it.id == parsed.id } + parsed
+            s.copy(customThemes = updated, themeId = parsed.id)
+        }
+        toast("Imported theme ${parsed.name}")
+        return true
+    }
+
+    fun applyAppIcon(iconId: String) {
+        AppIconManager.applyIcon(getApplication(), iconId)
+        updateSettings { it.copy(appIconId = iconId) }
+        toast("App icon switched to $iconId")
+    }
+
+    fun saveGestureRune(rune: GestureRune) {
+        updateSettings { it.copy(gestureRunes = it.gestureRunes + rune) }
+        toast("Saved gesture rune ${rune.name}")
+    }
+
+    fun executeGestureRune(rune: GestureRune, onPasteRequested: () -> Unit) {
+        when {
+            rune.actionKey == "zoom" -> togglePaneZoom()
+            rune.actionKey == "split_h" -> splitFocusedPane(HerdrDocument.Axis.ROW)
+            rune.actionKey == "ctrl_c" -> sendTerminalText("\u0003")
+            rune.actionKey == "clear" -> sendTerminalText("\u000C")
+            rune.actionKey == "mic" -> setShowDictationSheet(true)
+            rune.actionKey == "paste" -> onPasteRequested()
+            rune.actionKey.startsWith("seq:") -> sendTerminalText(rune.actionKey.removePrefix("seq:"))
+        }
+        toast("Rune ${rune.name}: ${rune.actionLabel}")
     }
 
     // ---- Host Gateway: Diff, Files/SFTP, Web Preview, Multiplexer Picker ---
@@ -937,9 +1221,7 @@ class AppController(application: Application) : AndroidViewModel(application) {
         val conn = sshConnection
         if (conn == null) {
             val entries = demoSeed.sampleFiles[path] ?: demoSeed.sampleFiles["/srv/work/hc-android"].orEmpty()
-            _ui.update {
-                it.copy(gateway = it.gateway.copy(currentPath = path, files = entries, filesLoading = false, previewFilePath = null))
-            }
+            _ui.update { it.copy(gateway = it.gateway.copy(currentPath = path, files = entries, filesLoading = false, previewFilePath = null)) }
             return
         }
         viewModelScope.launch {
@@ -955,10 +1237,7 @@ class AppController(application: Application) : AndroidViewModel(application) {
     }
 
     fun previewRemoteFile(entry: RemoteFileEntry) {
-        if (entry.isDirectory) {
-            refreshFiles(entry.fullPath)
-            return
-        }
+        if (entry.isDirectory) { refreshFiles(entry.fullPath); return }
         val conn = sshConnection
         if (conn == null) {
             val text = demoSeed.sampleFileContents[entry.fullPath]
@@ -972,61 +1251,43 @@ class AppController(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun closeFilePreview() {
-        _ui.update { it.copy(gateway = it.gateway.copy(previewFilePath = null, previewFileContent = null)) }
-    }
+    fun closeFilePreview() = _ui.update { it.copy(gateway = it.gateway.copy(previewFilePath = null, previewFileContent = null)) }
 
     fun uploadFileBytes(fileName: String, bytes: ByteArray, insertIntoTerminal: Boolean = true) {
         viewModelScope.launch {
             val address = _ui.value.workspace.focusedTerminalAddress()
             val uploadedPath = when {
-                herdrClient != null && address != null -> runCatching {
-                    herdrClient!!.terminalPut(address, fileName, bytes)
-                }.getOrNull()
+                herdrClient != null && address != null -> runCatching { herdrClient!!.terminalPut(address, fileName, bytes) }.getOrNull()
                 sshConnection != null -> runCatching {
-                    val targetDir = _ui.value.gateway.currentPath.trimEnd('/')
-                    sshConnection!!.sftpUploadBytes("$targetDir/$fileName", bytes)
+                    sshConnection!!.sftpUploadBytes("${_ui.value.gateway.currentPath.trimEnd('/')}/$fileName", bytes)
                 }.getOrNull()
                 else -> "/tmp/demo-uploads/$fileName"
             }
             if (uploadedPath != null) {
-                if (insertIntoTerminal) {
-                    sendTerminalText("$uploadedPath ", address)
-                }
+                if (insertIntoTerminal) sendTerminalText("$uploadedPath ", address)
                 toast("Uploaded to $uploadedPath")
                 refreshFiles()
-            } else {
-                toast("Upload failed")
-            }
+            } else toast("Upload failed")
         }
     }
 
     fun startPortForward(remotePort: Int, localPort: Int = 0) {
         val conn = sshConnection
         if (conn == null) {
-            _ui.update {
-                it.copy(
-                    gateway = it.gateway.copy(webPreviewUrl = "http://127.0.0.1:$remotePort"),
-                    toastMessage = "Demo preview pointed to :$remotePort (connect SSH for live tunnel)",
-                )
-            }
+            _ui.update { it.copy(gateway = it.gateway.copy(webPreviewUrl = "http://127.0.0.1:$remotePort"), toastMessage = "Demo preview pointed to :$remotePort") }
             return
         }
         viewModelScope.launch {
-            val res = runCatching { conn.startLocalPortForward(localPort, "127.0.0.1", remotePort) }
-            res.onSuccess { fwd ->
-                _ui.update { cur ->
-                    cur.copy(
-                        gateway = cur.gateway.copy(
-                            activeForwards = conn.listActiveForwards(),
-                            webPreviewUrl = "http://127.0.0.1:${fwd.localPort}",
-                        ),
-                        toastMessage = "Forwarding 127.0.0.1:${fwd.localPort} -> :${fwd.remotePort}",
-                    )
+            runCatching { conn.startLocalPortForward(localPort, "127.0.0.1", remotePort) }
+                .onSuccess { fwd ->
+                    _ui.update { cur ->
+                        cur.copy(
+                            gateway = cur.gateway.copy(activeForwards = conn.listActiveForwards(), webPreviewUrl = "http://127.0.0.1:${fwd.localPort}"),
+                            toastMessage = "Forwarding 127.0.0.1:${fwd.localPort} → :${fwd.remotePort}",
+                        )
+                    }
                 }
-            }.onFailure { err ->
-                toast("Port forward failed: ${err.message}")
-            }
+                .onFailure { toast("Port forward failed: ${it.message}") }
         }
     }
 
@@ -1038,9 +1299,7 @@ class AppController(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun setWebPreviewUrl(url: String) {
-        _ui.update { it.copy(gateway = it.gateway.copy(webPreviewUrl = url)) }
-    }
+    fun setWebPreviewUrl(url: String) = _ui.update { it.copy(gateway = it.gateway.copy(webPreviewUrl = url)) }
 
     fun discoverRemoteMultiplexers() {
         val conn = sshConnection
@@ -1080,8 +1339,7 @@ class AppController(application: Application) : AndroidViewModel(application) {
     fun saveHost(host: HostProfile) {
         _ui.update { cur ->
             val exists = cur.hosts.any { it.id == host.id }
-            val next = if (exists) cur.hosts.map { if (it.id == host.id) host else it } else cur.hosts + host
-            cur.copy(hosts = next)
+            cur.copy(hosts = if (exists) cur.hosts.map { if (it.id == host.id) host else it } else cur.hosts + host)
         }
         persistVault()
         toast("Saved host ${host.name}")
@@ -1133,24 +1391,19 @@ class AppController(application: Application) : AndroidViewModel(application) {
 
     fun toggleBonjourLanScan() {
         if (_ui.value.isScanningLan) {
-            lanScanJob?.cancel()
-            lanScanJob = null
+            lanScanJob?.cancel(); lanScanJob = null
             _ui.update { it.copy(isScanningLan = false) }
             return
         }
         _ui.update { it.copy(isScanningLan = true, bonjourServers = emptyList()) }
         lanScanJob = viewModelScope.launch {
-            bonjour.discover().collect { list ->
-                _ui.update { it.copy(bonjourServers = list) }
-            }
+            bonjour.discover().collect { list -> _ui.update { it.copy(bonjourServers = list) } }
         }
     }
 
     private fun updateHostLastConnected(hostId: String) {
         val now = System.currentTimeMillis()
-        _ui.update { cur ->
-            cur.copy(hosts = cur.hosts.map { if (it.id == hostId) it.copy(lastConnectedMs = now) else it })
-        }
+        _ui.update { cur -> cur.copy(hosts = cur.hosts.map { if (it.id == hostId) it.copy(lastConnectedMs = now) else it }) }
         persistVault()
     }
 
@@ -1164,13 +1417,7 @@ class AppController(application: Application) : AndroidViewModel(application) {
         } else {
             sendTerminalText(if (sendEnter) "$finalText\r" else finalText, addr)
         }
-        val rec = TranscriptionRecord(
-            id = UUID.randomUUID().toString(),
-            rawText = rawText,
-            finalText = finalText,
-            timestampMs = System.currentTimeMillis(),
-            targetTerminal = addr,
-        )
+        val rec = TranscriptionRecord(UUID.randomUUID().toString(), rawText, finalText, System.currentTimeMillis(), addr)
         updateSettings { it.copy(transcriptions = listOf(rec) + it.transcriptions) }
         _ui.update { it.copy(showDictationSheet = false, toastMessage = "Dictated: $finalText") }
     }
@@ -1180,18 +1427,15 @@ class AppController(application: Application) : AndroidViewModel(application) {
         toast("Added shortcut ${shortcut.label}")
     }
 
-    fun deleteShortcut(id: String) {
-        updateSettings { it.copy(shortcuts = it.shortcuts.filterNot { s -> s.id == id }) }
-    }
+    fun deleteShortcut(id: String) = updateSettings { it.copy(shortcuts = it.shortcuts.filterNot { s -> s.id == id }) }
 
     fun addDictationReplacement(spoken: String, replacement: String) {
         val rule = DictationReplacement(UUID.randomUUID().toString(), spoken.trim(), replacement.trim())
         updateSettings { it.copy(dictationReplacements = it.dictationReplacements + rule) }
     }
 
-    fun deleteDictationReplacement(id: String) {
+    fun deleteDictationReplacement(id: String) =
         updateSettings { it.copy(dictationReplacements = it.dictationReplacements.filterNot { r -> r.id == id }) }
-    }
 
     fun updateSettings(transform: (AppSettings) -> AppSettings) {
         viewModelScope.launch { settingsRepo.update(transform) }
@@ -1208,17 +1452,19 @@ class AppController(application: Application) : AndroidViewModel(application) {
     fun setShowDictationSheet(show: Boolean) = _ui.update { it.copy(showDictationSheet = show) }
     fun setShowCopyScreenSheet(show: Boolean) = _ui.update { it.copy(showCopyScreenSheet = show) }
     fun setShowMultiplexerSheet(show: Boolean) = _ui.update { it.copy(showMultiplexerSheet = show) }
+    fun setShowRuneDrawOverlay(show: Boolean) = _ui.update { it.copy(showRuneDrawOverlay = show) }
 
     fun toast(msg: String) = _ui.update { it.copy(toastMessage = msg) }
     fun clearToast() = _ui.update { it.copy(toastMessage = null) }
 
-    private fun bumpTerminalRevision() {
-        _ui.update { it.copy(terminalRevision = it.terminalRevision + 1) }
-    }
+    private fun bumpTerminalRevision() = _ui.update { it.copy(terminalRevision = it.terminalRevision + 1) }
 
     override fun onCleared() {
         super.onCleared()
+        roamingMonitor.stop()
         lanScanJob?.cancel()
+        whisperEngine.close()
         disconnectTransportOnly()
+        emulators.values.forEach { it.close() }
     }
 }

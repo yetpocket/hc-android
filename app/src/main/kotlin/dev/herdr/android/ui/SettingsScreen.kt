@@ -1,8 +1,10 @@
 package dev.herdr.android.ui
 
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -14,11 +16,13 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
@@ -33,27 +37,55 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.journeyapps.barcodescanner.ScanContract
+import com.journeyapps.barcodescanner.ScanOptions
+import dev.herdr.android.i18n.AppLocalizations
+import dev.herdr.android.security.AppIconManager
 import dev.herdr.android.state.AppSettings
 import dev.herdr.android.state.CursorStyle
+import dev.herdr.android.state.WhisperUiState
+import dev.herdr.core.terminal.GhosttyNativeBridge
 import dev.herdr.core.terminal.TerminalThemes
 
 /**
- * Full Settings Hub for Herdr Android: 11 terminal themes, typography & cursor,
- * Zen Mode & gestures, and Voice Dictation replacement dictionary.
+ * Full Settings Hub for Herdr Android:
+ * - Native engine status (`libghostty.so`, `Mosh SSP OCB3`, `whisper.cpp`)
+ * - 11+ Terminal Themes + Camera QR Theme Import + JSON Export
+ * - Typography, Ligatures, Custom External `.ttf` Font Importer, Cursor Style
+ * - Zen Mode, Gestures, Volume-Down Draw Rune, Observe-only Default
+ * - Biometric App Lock, 6 Switchable Launcher Icons, 7-Language Switcher
+ * - Voice Dictation Replacement Dictionary
  */
 @Composable
 fun SettingsScreen(
     settings: AppSettings,
+    whisperState: WhisperUiState,
     onUpdateSettings: ((AppSettings) -> AppSettings) -> Unit,
+    onImportThemeJson: (String) -> Boolean,
+    onPickCustomFont: () -> Unit,
+    onApplyAppIcon: (String) -> Unit,
     onAddReplacement: (spoken: String, replacement: String) -> Unit,
     onDeleteReplacement: (id: String) -> Unit,
+    onToast: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val clipboard = LocalClipboardManager.current
     var newSpoken by remember { mutableStateOf("") }
     var newReplacement by remember { mutableStateOf("") }
+
+    val themeQrScanner = rememberLauncherForActivityResult(ScanContract()) { result ->
+        val raw = result.contents ?: return@rememberLauncherForActivityResult
+        if (!onImportThemeJson(raw)) {
+            onToast("Invalid theme QR JSON")
+        }
+    }
+
+    val allThemes = remember(settings.customThemes) { TerminalThemes.all + settings.customThemes }
 
     LazyColumn(
         modifier = modifier
@@ -66,11 +98,101 @@ fun SettingsScreen(
             Text("Settings", fontSize = 18.sp, fontWeight = FontWeight.Bold)
         }
 
-        // Terminal Themes (11 curated themes)
+        // Native Engines Telemetry
+        item {
+            SettingsSection("Native Engines") {
+                Text(
+                    text = "• Terminal VT: ${if (GhosttyNativeBridge.isAvailable) "libghostty.so (native arm64-v8a)" else "JVM fallback"} + Kitty/Sixel",
+                    fontSize = 11.sp,
+                    fontFamily = JetBrainsMonoFamily,
+                )
+                Text(
+                    text = "• Roaming Transport: Mosh SSP (RFC 7253 AES-128-OCB3 + UDP rebind)",
+                    fontSize = 11.sp,
+                    fontFamily = JetBrainsMonoFamily,
+                )
+                Text(
+                    text = "• Voice Engine: ${if (whisperState.nativeAvailable) "whisper.cpp (${whisperState.loadedModelName ?: "no model loaded"})" else "System Speech"}",
+                    fontSize = 11.sp,
+                    fontFamily = JetBrainsMonoFamily,
+                )
+            }
+        }
+
+        // Language Switcher (7 languages + System)
+        item {
+            SettingsSection("Language / 语言 / 言語") {
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    val options = listOf("system" to "System") + AppLocalizations.all.map { it.languageCode to it.languageName }
+                    options.forEach { (code, label) ->
+                        val active = settings.languageCode == code
+                        Surface(
+                            onClick = { onUpdateSettings { it.copy(languageCode = code) } },
+                            shape = RoundedCornerShape(7.dp),
+                            color = if (active) MaterialTheme.colorScheme.primary.copy(alpha = 0.2f) else MaterialTheme.colorScheme.background,
+                            border = BorderStroke(1.dp, if (active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline),
+                        ) {
+                            Text(label, fontSize = 11.sp, modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp))
+                        }
+                    }
+                }
+            }
+        }
+
+        // App Icon Picker (6 Launcher Aliases)
+        item {
+            SettingsSection("App Icon") {
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    AppIconManager.icons.forEach { opt ->
+                        val selected = settings.appIconId == opt.id
+                        Surface(
+                            onClick = { onApplyAppIcon(opt.id) },
+                            shape = RoundedCornerShape(10.dp),
+                            color = Color(opt.previewBg),
+                            border = BorderStroke(if (selected) 2.dp else 1.dp, if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline),
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                            ) {
+                                Text("H", color = Color(opt.previewFg), fontWeight = FontWeight.ExtraBold, fontSize = 16.sp)
+                                Text(opt.label, color = Color(opt.previewFg).copy(alpha = 0.85f), fontSize = 10.sp)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Terminal Themes + QR Import / Export
         item {
             SettingsSection("Terminal Theme") {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(onClick = {
+                        themeQrScanner.launch(
+                            ScanOptions().apply {
+                                setDesiredBarcodeFormats(ScanOptions.QR_CODE)
+                                setPrompt("Scan Terminal Theme JSON QR")
+                                setBeepEnabled(false)
+                                setOrientationLocked(false)
+                            }
+                        )
+                    }) { Text("Scan Theme QR", fontSize = 11.sp) }
+                    OutlinedButton(onClick = {
+                        val cur = TerminalThemes.byId(settings.themeId, settings.customThemes)
+                        clipboard.setText(AnnotatedString(TerminalThemes.exportThemeJson(cur)))
+                        onToast("Copied ${cur.name} JSON")
+                    }) { Text("Copy Theme JSON", fontSize = 11.sp) }
+                }
+                Spacer(Modifier.height(4.dp))
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    TerminalThemes.all.forEach { theme ->
+                    allThemes.forEach { theme ->
                         val selected = theme.id == settings.themeId
                         Surface(
                             onClick = { onUpdateSettings { it.copy(themeId = theme.id) } },
@@ -111,9 +233,40 @@ fun SettingsScreen(
             }
         }
 
-        // Typography & Cursor
+        // Typography, Ligatures, Custom External Font & Cursor
         item {
-            SettingsSection("Terminal Typography & Cursor") {
+            SettingsSection("Terminal Typography & Fonts") {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Font Family", fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                        Text(
+                            text = if (settings.customFontPath.isBlank()) "JetBrains Mono Nerd Font (bundled)"
+                            else settings.customFontPath.substringAfterLast('/'),
+                            fontSize = 11.sp,
+                            fontFamily = JetBrainsMonoFamily,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        OutlinedButton(onClick = onPickCustomFont) { Text("Import .ttf", fontSize = 11.sp) }
+                        if (settings.customFontPath.isNotBlank()) {
+                            OutlinedButton(onClick = { onUpdateSettings { it.copy(customFontPath = "") } }) {
+                                Text("Reset", fontSize = 11.sp)
+                            }
+                        }
+                    }
+                }
+
+                ToggleRow(
+                    title = "Programming Ligatures",
+                    subtitle = "Enable OpenType liga / calt ligatures (=>, ->, !=)",
+                    checked = settings.enableLigatures,
+                ) { v -> onUpdateSettings { it.copy(enableLigatures = v) } }
+
                 Text("Font Size: ${String.format("%.1f", settings.fontSizeSp)} sp", fontSize = 12.sp)
                 Slider(
                     value = settings.fontSizeSp,
@@ -126,7 +279,7 @@ fun SettingsScreen(
                     onValueChange = { v -> onUpdateSettings { it.copy(lineHeightScale = v) } },
                     valueRange = 0.95f..1.55f,
                 )
-                Spacer(Modifier.height(6.dp))
+                Spacer(Modifier.height(4.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     CursorStyle.entries.forEach { style ->
                         val active = settings.cursorStyle == style
@@ -143,14 +296,26 @@ fun SettingsScreen(
             }
         }
 
-        // Gestures, Zen Mode & Herdr Controls
+        // Security, Zen Mode, Gestures & Controls
         item {
-            SettingsSection("Zen Mode, Gestures & Control") {
+            SettingsSection("Security, Zen Mode & Gestures") {
+                ToggleRow(
+                    title = "Biometric App Lock",
+                    subtitle = "Require fingerprint / face / device PIN to unlock Herdr",
+                    checked = settings.biometricLockEnabled,
+                ) { v -> onUpdateSettings { it.copy(biometricLockEnabled = v) } }
+
                 ToggleRow(
                     title = "Zen Mode",
                     subtitle = "Hide top chrome for full-screen terminal focus",
                     checked = settings.zenModeEnabled,
                 ) { v -> onUpdateSettings { it.copy(zenModeEnabled = v) } }
+
+                ToggleRow(
+                    title = "Volume Down Draws Gesture Rune",
+                    subtitle = "Press hardware Volume Down key to open Draw-Rune canvas",
+                    checked = settings.volumeDownDrawsRune,
+                ) { v -> onUpdateSettings { it.copy(volumeDownDrawsRune = v) } }
 
                 ToggleRow(
                     title = "Swipe to Switch Tabs",
@@ -166,7 +331,7 @@ fun SettingsScreen(
 
                 ToggleRow(
                     title = "Show Accessory Toolbar",
-                    subtitle = "Esc, Tab, ⇧Tab, Ctrl, Alt, D-Pad, Mic, Runes above keyboard",
+                    subtitle = "Esc, Tab, ⇧Tab, Ctrl, Alt, D-Pad, Mic, Runes, Draw, Shot",
                     checked = settings.showAccessoryToolbar,
                 ) { v -> onUpdateSettings { it.copy(showAccessoryToolbar = v) } }
 
@@ -224,17 +389,11 @@ fun SettingsScreen(
                 Spacer(Modifier.height(8.dp))
                 settings.dictationReplacements.forEach { rule ->
                     Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(vertical = 4.dp),
+                        modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Text(
-                            text = "\"${rule.spoken}\"  →  \"${rule.replacement}\"",
-                            fontSize = 12.sp,
-                            fontFamily = JetBrainsMonoFamily,
-                        )
+                        Text("\"${rule.spoken}\"  →  \"${rule.replacement}\"", fontSize = 12.sp, fontFamily = JetBrainsMonoFamily)
                         Text(
                             text = "×",
                             color = StatusColors.Blocked,

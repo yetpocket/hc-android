@@ -1,6 +1,10 @@
 package dev.herdr.android.ui
 
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.compose.foundation.BorderStroke
+import com.journeyapps.barcodescanner.ScanContract
+import com.journeyapps.barcodescanner.ScanOptions
+import dev.herdr.core.transport.PivSmartCardManager
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -66,6 +70,11 @@ fun HostsScreen(
     var editingHost by remember { mutableStateOf<HostProfile?>(null) }
     var showImportDialog by remember { mutableStateOf(false) }
 
+    val qrScanner = rememberLauncherForActivityResult(ScanContract()) { result ->
+        val contents = result.contents ?: return@rememberLauncherForActivityResult
+        onImportUri(contents)
+    }
+
     Column(modifier = modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
         Row(
             modifier = Modifier
@@ -76,12 +85,24 @@ fun HostsScreen(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text("Hosts & Machines", fontSize = 15.sp, fontWeight = FontWeight.Bold)
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
                 OutlinedButton(onClick = onToggleLanScan) {
-                    Text(if (isScanningLan) "Stop LAN" else "LAN Scan", fontSize = 11.sp)
+                    Text(if (isScanningLan) "Stop" else "LAN", fontSize = 11.sp)
+                }
+                OutlinedButton(onClick = {
+                    qrScanner.launch(
+                        ScanOptions().apply {
+                            setDesiredBarcodeFormats(ScanOptions.QR_CODE)
+                            setPrompt("Scan Herdr / SSH Host QR Code")
+                            setBeepEnabled(false)
+                            setOrientationLocked(false)
+                        }
+                    )
+                }) {
+                    Text("Scan QR", fontSize = 11.sp)
                 }
                 OutlinedButton(onClick = { showImportDialog = true }) {
-                    Text("URI / QR", fontSize = 11.sp)
+                    Text("URI", fontSize = 11.sp)
                 }
                 Button(onClick = {
                     editingHost = HostProfile(name = "", host = "", username = "root")
@@ -398,6 +419,9 @@ private fun HostEditorDialog(
 fun SshKeysScreen(
     keys: List<SshKeyRecord>,
     knownHosts: List<KnownHostPin>,
+    pivAwaitingTap: Boolean = false,
+    lastPivCard: PivSmartCardManager.PivCardInfo? = null,
+    onTogglePivTap: (Boolean) -> Unit = {},
     onGenerateKey: (name: String, algorithm: String) -> Unit,
     onImportKey: (name: String, privPem: String, pubLine: String) -> Unit,
     onDeleteKey: (String) -> Unit,
@@ -431,6 +455,44 @@ fun SshKeysScreen(
             modifier = Modifier.fillMaxSize().padding(12.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
+            // NFC YubiKey PIV Hardware Smart Card Section
+            item {
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = MaterialTheme.colorScheme.primary.copy(alpha = 0.08f),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.4f)),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("NFC YubiKey PIV Smart Card", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.primary)
+                                Text(
+                                    text = if (pivAwaitingTap) "Hold YubiKey / PIV card against NFC antenna…" else "Read hardware slot 9A certificate via ISO-7816 APDU",
+                                    fontSize = 11.sp,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            OutlinedButton(onClick = { onTogglePivTap(!pivAwaitingTap) }) {
+                                Text(if (pivAwaitingTap) "Cancel" else "Scan NFC", fontSize = 11.sp)
+                            }
+                        }
+                        lastPivCard?.let { card ->
+                            Text("${card.slot.label} · ${card.algorithm}", fontSize = 11.sp, fontFamily = JetBrainsMonoFamily)
+                            Text(card.fingerprintSha256, fontSize = 10.sp, fontFamily = JetBrainsMonoFamily, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            TextButton(onClick = {
+                                clipboard.setText(AnnotatedString(card.openSshPublicKey))
+                                onToast("Copied PIV OpenSSH public key")
+                            }) { Text("Copy PIV Public Key", fontSize = 11.sp) }
+                        }
+                    }
+                }
+            }
+
             if (keys.isEmpty()) {
                 item {
                     Text(

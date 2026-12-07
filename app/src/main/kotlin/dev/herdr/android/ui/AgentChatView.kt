@@ -13,9 +13,16 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.ui.draw.clip
+import kotlinx.coroutines.launch
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -71,10 +78,13 @@ fun AgentChatView(
     onCopyAll: (String) -> Unit,
     onAttachFile: () -> Unit,
     onOpenDictation: () -> Unit,
+    onSyncJsonl: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     var draft by remember { mutableStateOf("") }
     var showModelPicker by remember { mutableStateOf(false) }
+    val listState = rememberLazyListState()
+    val scope = rememberCoroutineScope()
 
     Column(
         modifier = modifier
@@ -120,38 +130,97 @@ fun AgentChatView(
                     )
                 }
             }
-            Text(
-                text = "Copy All",
-                fontSize = 11.sp,
-                color = MaterialTheme.colorScheme.primary,
-                modifier = Modifier.clickable {
-                    onCopyAll(ChatSessionParser.formatAllAsTranscript(session))
-                },
-            )
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    text = "Sync JSONL",
+                    fontSize = 11.sp,
+                    color = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.clickable(onClick = onSyncJsonl),
+                )
+                Text(
+                    text = "Copy All",
+                    fontSize = 11.sp,
+                    color = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.clickable {
+                        onCopyAll(ChatSessionParser.formatAllAsTranscript(session))
+                    },
+                )
+            }
+        }
+
+        // Subagent pulse bar
+        if (session.subagents.isNotEmpty()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.08f))
+                    .padding(horizontal = 12.dp, vertical = 5.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text("Subagents:", fontSize = 10.sp, fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.primary)
+                session.subagents.take(3).forEach { sub ->
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Box(modifier = Modifier.size(6.dp).clip(CircleShape).background(StatusColors.Working))
+                        Text(sub.label, fontSize = 10.sp, fontFamily = JetBrainsMonoFamily, color = MaterialTheme.colorScheme.onSurface)
+                    }
+                }
+            }
         }
 
         HorizontalDivider(color = MaterialTheme.colorScheme.outline)
 
-        // Messages list
-        LazyColumn(
-            modifier = Modifier
-                .weight(1f)
-                .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 10.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            if (session.messages.isEmpty()) {
-                item {
-                    Text(
-                        text = "Chat view syncs directly with terminal ${session.terminalAddress}. Send a prompt below or switch to Terminal mode anytime.",
-                        fontSize = 13.sp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(16.dp),
-                    )
+        // Messages list + right-edge Session Minimap scrubber
+        Row(modifier = Modifier.weight(1f).fillMaxWidth()) {
+            LazyColumn(
+                state = listState,
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxHeight()
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                if (session.messages.isEmpty()) {
+                    item {
+                        Text(
+                            text = "Chat view syncs directly with terminal ${session.terminalAddress}. Tap Sync JSONL to pull full Claude/Codex logs or send a prompt below.",
+                            fontSize = 13.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(16.dp),
+                        )
+                    }
+                }
+                items(session.messages, key = { it.id }) { msg ->
+                    ChatMessageCard(msg)
                 }
             }
-            items(session.messages, key = { it.id }) { msg ->
-                ChatMessageCard(msg)
+
+            if (session.messages.size >= 2) {
+                Column(
+                    modifier = Modifier
+                        .width(18.dp)
+                        .fillMaxHeight()
+                        .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.5f))
+                        .padding(vertical = 10.dp, horizontal = 4.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp, Alignment.Top),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    session.messages.forEachIndexed { idx, msg ->
+                        val color = when {
+                            msg.role == ChatRole.USER -> MaterialTheme.colorScheme.primary
+                            msg.toolSteps.isNotEmpty() -> StatusColors.Working
+                            else -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f)
+                        }
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(if (msg.toolSteps.isNotEmpty()) 8.dp else 5.dp)
+                                .clip(RoundedCornerShape(3.dp))
+                                .background(color)
+                                .clickable { scope.launch { listState.animateScrollToItem(idx) } }
+                        )
+                    }
+                }
             }
         }
 

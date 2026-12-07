@@ -2,10 +2,15 @@ package dev.herdr.android.ui
 
 import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Paint
+import android.graphics.Rect
+import android.graphics.RectF
 import android.graphics.Typeface
 import android.net.Uri
 import android.text.InputType
+import java.io.File
 import android.view.KeyEvent
 import android.view.inputmethod.BaseInputConnection
 import android.view.inputmethod.EditorInfo
@@ -71,6 +76,8 @@ fun TerminalCanvasView(
     theme: TerminalTheme,
     fontSizeSp: Float,
     lineHeightScale: Float,
+    enableLigatures: Boolean = true,
+    customFontPath: String = "",
     cursorStyle: CursorStyle,
     ctrlArmed: Boolean,
     altArmed: Boolean,
@@ -89,19 +96,26 @@ fun TerminalCanvasView(
     val context = LocalContext.current
     val density = LocalDensity.current
 
-    val typeface = remember(context) {
-        ResourcesCompat.getFont(context, R.font.jetbrains_mono_regular) ?: Typeface.MONOSPACE
+    val typeface = remember(context, customFontPath) {
+        customFontPath.takeIf { it.isNotBlank() && File(it).exists() }?.let {
+            runCatching { Typeface.createFromFile(it) }.getOrNull()
+        } ?: ResourcesCompat.getFont(context, R.font.jetbrains_mono_regular) ?: Typeface.MONOSPACE
     }
-    val boldTypeface = remember(context) {
-        ResourcesCompat.getFont(context, R.font.jetbrains_mono_bold) ?: Typeface.create(typeface, Typeface.BOLD)
+    val boldTypeface = remember(context, customFontPath, typeface) {
+        if (customFontPath.isNotBlank() && File(customFontPath).exists()) {
+            Typeface.create(typeface, Typeface.BOLD)
+        } else {
+            ResourcesCompat.getFont(context, R.font.jetbrains_mono_bold) ?: Typeface.create(typeface, Typeface.BOLD)
+        }
     }
 
     val textSizePx = with(density) { fontSizeSp.sp.toPx() }
-    val paint = remember(textSizePx, typeface) {
+    val paint = remember(textSizePx, typeface, enableLigatures) {
         Paint(Paint.ANTI_ALIAS_FLAG).apply {
             this.typeface = typeface
             textSize = textSizePx
             isSubpixelText = true
+            fontFeatureSettings = if (enableLigatures) "liga,calt" else "liga 0,calt 0"
         }
     }
     val cellWidth = remember(paint, textSizePx) {
@@ -357,6 +371,29 @@ private fun DrawScope.drawTerminalGrid(
 
                 val glyph = String(Character.toChars(cp))
                 canvas.drawText(glyph, x, yBase, paint)
+            }
+        }
+    }
+
+    // Draw inline Kitty Graphics Protocol & Sixel images
+    if (snapshot.images.isNotEmpty()) {
+        for (img in snapshot.images) {
+            val bmp: Bitmap? = when {
+                img.pngBytes != null -> runCatching {
+                    BitmapFactory.decodeByteArray(img.pngBytes, 0, img.pngBytes!!.size)
+                }.getOrNull()
+                img.rgbaPixels != null && img.pixelWidth > 0 && img.pixelHeight > 0 -> runCatching {
+                    Bitmap.createBitmap(img.rgbaPixels!!, img.pixelWidth, img.pixelHeight, Bitmap.Config.ARGB_8888)
+                }.getOrNull()
+                else -> null
+            }
+            if (bmp != null) {
+                val left = img.col * cellWidth
+                val top = img.row * cellHeight
+                val right = left + img.colsSpan * cellWidth
+                val bottom = top + img.rowsSpan * cellHeight
+                canvas.drawBitmap(bmp, Rect(0, 0, bmp.width, bmp.height), RectF(left, top, right, bottom), null)
+                bmp.recycle()
             }
         }
     }

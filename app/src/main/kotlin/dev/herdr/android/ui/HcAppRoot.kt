@@ -17,7 +17,6 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
@@ -27,6 +26,8 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
 import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
@@ -36,8 +37,10 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -56,6 +59,10 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import dev.herdr.android.i18n.AppLocalizations
+import dev.herdr.android.i18n.LocalAppStrings
+import dev.herdr.android.security.BiometricAuthHelper
+import dev.herdr.android.security.TerminalScreenshotExporter
 import dev.herdr.android.state.AppController
 import dev.herdr.android.state.AppDestination
 import dev.herdr.android.state.AppSettings
@@ -66,13 +73,17 @@ import dev.herdr.core.herdr.HerdrDocument
 import dev.herdr.core.terminal.KeyEncoder
 import dev.herdr.core.terminal.TerminalTheme
 import dev.herdr.core.terminal.TerminalThemes
+import dev.herdr.core.transport.MoshUdpClient
 import kotlinx.coroutines.launch
 
 @Composable
 fun HcAppRoot(controller: AppController) {
     val ui by controller.ui.collectAsState()
     val settings by controller.settings.collectAsState()
-    val theme = remember(settings.themeId) { TerminalThemes.byId(settings.themeId) }
+    val theme = remember(settings.themeId, settings.customThemes) {
+        TerminalThemes.byId(settings.themeId, settings.customThemes)
+    }
+    val strings = remember(settings.languageCode) { AppLocalizations.resolve(settings.languageCode) }
 
     val drawerState = rememberDrawerState(DrawerValue.Closed)
     val snackbarHostState = remember { SnackbarHostState() }
@@ -93,6 +104,35 @@ fun HcAppRoot(controller: AppController) {
         }
     }
 
+    val fontPicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri: Uri? ->
+        if (uri != null) {
+            runCatching {
+                val name = queryFileName(context, uri) ?: "custom.ttf"
+                val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                if (bytes != null) controller.importCustomFont(name, bytes)
+            }
+        }
+    }
+
+    val whisperModelPicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri: Uri? ->
+        if (uri != null) {
+            runCatching {
+                val name = queryFileName(context, uri) ?: "ggml-model.bin"
+                val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                if (bytes != null) controller.importWhisperModelFile(name, bytes)
+            }
+        }
+    }
+
+    val doPaste: () -> Unit = {
+        val text = clipboard.getText()?.text.orEmpty()
+        if (text.isNotEmpty()) {
+            val addr = ui.workspace.focusedTerminalAddress()
+            val bp = addr?.let { controller.emulatorFor(it).snapshot().bracketedPaste } ?: false
+            controller.sendTerminalBytes(KeyEncoder.encodePaste(text, bp), addr)
+        }
+    }
+
     LaunchedEffect(ui.toastMessage) {
         ui.toastMessage?.let { msg ->
             snackbarHostState.showSnackbar(msg)
@@ -100,194 +140,255 @@ fun HcAppRoot(controller: AppController) {
         }
     }
 
-    HcAppTheme(terminalTheme = theme) {
-        ModalNavigationDrawer(
-            drawerState = drawerState,
-            drawerContent = {
-                WorkspaceDrawerContent(
-                    workspace = ui.workspace,
-                    connectionStatus = ui.connectionStatus,
-                    currentDestination = ui.destination,
-                    inboxCount = ui.workspace.inboxAgents().size,
-                    onSelectSpace = controller::selectSpace,
-                    onSelectTab = controller::selectTab,
-                    onFocusTerminal = controller::focusTerminal,
-                    onNewSpace = controller::newSpace,
-                    onNewTab = { controller.newTabInActiveSpace() },
-                    onTogglePin = controller::togglePinTerminal,
-                    onSetGoal = controller::setTaskGoal,
-                    onKillIdleAgent = controller::killTerminal,
-                    onOpenMultiplexerPicker = controller::discoverRemoteMultiplexers,
-                    onNavigate = controller::navigate,
-                    onCloseDrawer = { scope.launch { drawerState.close() } },
-                )
-            },
-        ) {
-            Scaffold(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .statusBarsPadding()
-                    .navigationBarsPadding()
-                    .imePadding(),
-                snackbarHost = { SnackbarHost(snackbarHostState) },
-                containerColor = MaterialTheme.colorScheme.background,
-                topBar = {
-                    if (!settings.zenModeEnabled || ui.destination != AppDestination.WORKSPACE) {
-                        HerdrTopBar(
-                            ui = ui,
-                            onOpenDrawer = { scope.launch { drawerState.open() } },
-                            onSelectTab = controller::selectTab,
-                            onToggleViewportMode = {
-                                val next = if (ui.viewportMode == ViewportMode.TERMINAL) ViewportMode.CHAT else ViewportMode.TERMINAL
-                                controller.setViewportMode(next)
-                            },
-                            onSplitH = { controller.splitFocusedPane(HerdrDocument.Axis.ROW) },
-                            onSplitV = { controller.splitFocusedPane(HerdrDocument.Axis.COLUMN) },
-                            onToggleZoom = { controller.togglePaneZoom() },
-                            onToggleObserve = controller::toggleObserveOnly,
-                            onOpenPalette = { controller.setShowCommandPalette(true) },
-                            onOpenInbox = { controller.navigate(AppDestination.INBOX) },
-                            onBackToWorkspace = { controller.navigate(AppDestination.WORKSPACE) },
-                        )
-                    }
-                },
-            ) { innerPadding ->
+    CompositionLocalProvider(LocalAppStrings provides strings) {
+        HcAppTheme(terminalTheme = theme) {
+            if (ui.isAppLocked) {
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
-                        .padding(innerPadding)
+                        .background(MaterialTheme.colorScheme.background),
+                    contentAlignment = Alignment.Center,
                 ) {
-                    when (ui.destination) {
-                        AppDestination.WORKSPACE -> {
-                            WorkspaceViewport(
+                    Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        Text("▤ Herdr", fontSize = 24.sp, fontWeight = FontWeight.Bold)
+                        Text(strings.unlockTitle, color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 13.sp)
+                        Button(onClick = {
+                            if (BiometricAuthHelper.canAuthenticate(context)) {
+                                BiometricAuthHelper.authenticate(
+                                    context = context,
+                                    title = strings.unlockTitle,
+                                    onSuccess = { controller.unlockApp() },
+                                    onError = { controller.toast(it) },
+                                )
+                            } else {
+                                controller.unlockApp()
+                            }
+                        }) { Text("Authenticate") }
+                    }
+                }
+                return@HcAppTheme
+            }
+
+            ModalNavigationDrawer(
+                drawerState = drawerState,
+                drawerContent = {
+                    WorkspaceDrawerContent(
+                        workspace = ui.workspace,
+                        connectionStatus = ui.connectionStatus,
+                        currentDestination = ui.destination,
+                        inboxCount = ui.workspace.inboxAgents().size,
+                        onSelectSpace = controller::selectSpace,
+                        onSelectTab = controller::selectTab,
+                        onFocusTerminal = controller::focusTerminal,
+                        onNewSpace = controller::newSpace,
+                        onNewTab = { controller.newTabInActiveSpace() },
+                        onTogglePin = controller::togglePinTerminal,
+                        onSetGoal = controller::setTaskGoal,
+                        onKillIdleAgent = controller::killTerminal,
+                        onOpenMultiplexerPicker = controller::discoverRemoteMultiplexers,
+                        onNavigate = controller::navigate,
+                        onCloseDrawer = { scope.launch { drawerState.close() } },
+                    )
+                },
+            ) {
+                Scaffold(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .statusBarsPadding()
+                        .navigationBarsPadding()
+                        .imePadding(),
+                    snackbarHost = { SnackbarHost(snackbarHostState) },
+                    containerColor = MaterialTheme.colorScheme.background,
+                    topBar = {
+                        if (!settings.zenModeEnabled || ui.destination != AppDestination.WORKSPACE) {
+                            HerdrTopBar(
                                 ui = ui,
-                                settings = settings,
-                                theme = theme,
-                                controller = controller,
-                                ctrlState = ctrlState,
-                                altState = altState,
-                                onToggleCtrl = { ctrlState = nextModifierState(ctrlState) },
-                                onToggleAlt = { altState = nextModifierState(altState) },
-                                onConsumeModifiers = {
-                                    if (ctrlState == StickyModifierState.ONE_SHOT) ctrlState = StickyModifierState.OFF
-                                    if (altState == StickyModifierState.ONE_SHOT) altState = StickyModifierState.OFF
-                                },
-                                onPaste = {
-                                    val text = clipboard.getText()?.text.orEmpty()
-                                    if (text.isNotEmpty()) {
-                                        val addr = ui.workspace.focusedTerminalAddress()
-                                        val bp = addr?.let { controller.emulatorFor(it).snapshot().bracketedPaste } ?: false
-                                        controller.sendTerminalBytes(KeyEncoder.encodePaste(text, bp), addr)
-                                    }
-                                },
-                                onUploadFile = { filePicker.launch("*/*") },
-                                onCopyWord = { word ->
-                                    clipboard.setText(AnnotatedString(word))
-                                    controller.toast("Copied \"$word\"")
-                                },
                                 onOpenDrawer = { scope.launch { drawerState.open() } },
+                                onSelectTab = controller::selectTab,
+                                onToggleViewportMode = {
+                                    val next = if (ui.viewportMode == ViewportMode.TERMINAL) ViewportMode.CHAT else ViewportMode.TERMINAL
+                                    controller.setViewportMode(next)
+                                },
+                                onSplitH = { controller.splitFocusedPane(HerdrDocument.Axis.ROW) },
+                                onSplitV = { controller.splitFocusedPane(HerdrDocument.Axis.COLUMN) },
+                                onToggleZoom = { controller.togglePaneZoom() },
+                                onToggleObserve = controller::toggleObserveOnly,
+                                onOpenPalette = { controller.setShowCommandPalette(true) },
+                                onOpenInbox = { controller.navigate(AppDestination.INBOX) },
+                                onBackToWorkspace = { controller.navigate(AppDestination.WORKSPACE) },
                             )
                         }
-                        AppDestination.INBOX -> AgentInboxScreen(
-                            workspace = ui.workspace,
-                            onOpenAgent = controller::focusTerminal,
-                            onApprove = { controller.approveOrDenyAgent(it, true) },
-                            onDeny = { controller.approveOrDenyAgent(it, false) },
-                        )
-                        AppDestination.DIFF -> DiffViewerScreen(
-                            gateway = ui.gateway,
-                            onRefresh = controller::refreshDiff,
-                        )
-                        AppDestination.FILES -> FileBrowserScreen(
-                            gateway = ui.gateway,
-                            onNavigatePath = controller::refreshFiles,
-                            onOpenEntry = controller::previewRemoteFile,
-                            onClosePreview = controller::closeFilePreview,
-                            onUploadFile = { filePicker.launch("*/*") },
-                        )
-                        AppDestination.WEB_PREVIEW -> WebPreviewScreen(
-                            gateway = ui.gateway,
-                            onStartForward = { port -> controller.startPortForward(port) },
-                            onStopForward = controller::stopPortForward,
-                            onUrlChange = controller::setWebPreviewUrl,
-                        )
-                        AppDestination.HOSTS -> HostsScreen(
-                            hosts = ui.hosts,
-                            sshKeys = ui.sshKeys,
-                            bonjourServers = ui.bonjourServers,
-                            isScanningLan = ui.isScanningLan,
-                            onConnect = controller::connectHost,
-                            onSaveHost = controller::saveHost,
-                            onDeleteHost = controller::deleteHost,
-                            onImportUri = controller::importHostFromUri,
-                            onToggleLanScan = controller::toggleBonjourLanScan,
-                        )
-                        AppDestination.SSH_KEYS -> SshKeysScreen(
-                            keys = ui.sshKeys,
-                            knownHosts = ui.knownHosts,
-                            onGenerateKey = controller::generateSshKey,
-                            onImportKey = controller::importSshKey,
-                            onDeleteKey = controller::deleteSshKey,
-                            onRemoveKnownHost = controller::removeKnownHost,
-                            onToast = controller::toast,
-                        )
-                        AppDestination.SETTINGS -> SettingsScreen(
-                            settings = settings,
-                            onUpdateSettings = controller::updateSettings,
-                            onAddReplacement = controller::addDictationReplacement,
-                            onDeleteReplacement = controller::deleteDictationReplacement,
-                        )
+                    },
+                ) { innerPadding ->
+                    Box(modifier = Modifier.fillMaxSize().padding(innerPadding)) {
+                        when (ui.destination) {
+                            AppDestination.WORKSPACE -> {
+                                WorkspaceViewport(
+                                    ui = ui,
+                                    settings = settings,
+                                    theme = theme,
+                                    controller = controller,
+                                    ctrlState = ctrlState,
+                                    altState = altState,
+                                    onToggleCtrl = { ctrlState = nextModifierState(ctrlState) },
+                                    onToggleAlt = { altState = nextModifierState(altState) },
+                                    onConsumeModifiers = {
+                                        if (ctrlState == StickyModifierState.ONE_SHOT) ctrlState = StickyModifierState.OFF
+                                        if (altState == StickyModifierState.ONE_SHOT) altState = StickyModifierState.OFF
+                                    },
+                                    onPaste = doPaste,
+                                    onUploadFile = { filePicker.launch("*/*") },
+                                    onCaptureScreenshot = {
+                                        val addr = ui.workspace.focusedTerminalAddress()
+                                        if (addr != null) {
+                                            val snap = controller.emulatorFor(addr).snapshot()
+                                            TerminalScreenshotExporter.captureAndShare(context, snap, theme, settings.customFontPath)
+                                                .onFailure { controller.toast("Screenshot failed: ${it.message}") }
+                                        }
+                                    },
+                                    onCopyWord = { word ->
+                                        clipboard.setText(AnnotatedString(word))
+                                        controller.toast("Copied \"$word\"")
+                                    },
+                                    onOpenDrawer = { scope.launch { drawerState.open() } },
+                                )
+                            }
+                            AppDestination.INBOX -> AgentInboxScreen(
+                                workspace = ui.workspace,
+                                onOpenAgent = controller::focusTerminal,
+                                onApprove = { controller.approveOrDenyAgent(it, true) },
+                                onDeny = { controller.approveOrDenyAgent(it, false) },
+                            )
+                            AppDestination.DIFF -> DiffViewerScreen(
+                                gateway = ui.gateway,
+                                onRefresh = controller::refreshDiff,
+                            )
+                            AppDestination.FILES -> FileBrowserScreen(
+                                gateway = ui.gateway,
+                                onNavigatePath = controller::refreshFiles,
+                                onOpenEntry = controller::previewRemoteFile,
+                                onClosePreview = controller::closeFilePreview,
+                                onUploadFile = { filePicker.launch("*/*") },
+                            )
+                            AppDestination.WEB_PREVIEW -> WebPreviewScreen(
+                                gateway = ui.gateway,
+                                onStartForward = { port -> controller.startPortForward(port) },
+                                onStopForward = controller::stopPortForward,
+                                onUrlChange = controller::setWebPreviewUrl,
+                            )
+                            AppDestination.HOSTS -> HostsScreen(
+                                hosts = ui.hosts,
+                                sshKeys = ui.sshKeys,
+                                bonjourServers = ui.bonjourServers,
+                                isScanningLan = ui.isScanningLan,
+                                onConnect = controller::connectHost,
+                                onSaveHost = controller::saveHost,
+                                onDeleteHost = controller::deleteHost,
+                                onImportUri = controller::importHostFromUri,
+                                onToggleLanScan = controller::toggleBonjourLanScan,
+                            )
+                            AppDestination.SSH_KEYS -> SshKeysScreen(
+                                keys = ui.sshKeys,
+                                knownHosts = ui.knownHosts,
+                                pivAwaitingTap = ui.pivAwaitingTap,
+                                lastPivCard = ui.lastPivCard,
+                                onTogglePivTap = controller::setPivAwaitingTap,
+                                onGenerateKey = controller::generateSshKey,
+                                onImportKey = controller::importSshKey,
+                                onDeleteKey = controller::deleteSshKey,
+                                onRemoveKnownHost = controller::removeKnownHost,
+                                onToast = controller::toast,
+                            )
+                            AppDestination.SETTINGS -> SettingsScreen(
+                                settings = settings,
+                                whisperState = ui.whisper,
+                                onUpdateSettings = controller::updateSettings,
+                                onImportThemeJson = controller::importThemeFromJson,
+                                onPickCustomFont = { fontPicker.launch("*/*") },
+                                onApplyAppIcon = controller::applyAppIcon,
+                                onAddReplacement = controller::addDictationReplacement,
+                                onDeleteReplacement = controller::deleteDictationReplacement,
+                                onToast = controller::toast,
+                            )
+                        }
+
+                        if (ui.showRuneDrawOverlay) {
+                            RuneDrawOverlay(
+                                runes = settings.gestureRunes,
+                                onRecognized = { rune -> controller.executeGestureRune(rune, doPaste) },
+                                onSaveCustomRune = controller::saveGestureRune,
+                                onDismiss = { controller.setShowRuneDrawOverlay(false) },
+                            )
+                        }
                     }
                 }
             }
-        }
 
-        // ---- Modal Overlays ------------------------------------------------
-        if (ui.showCommandPalette) {
-            val entries = remember(ui.workspace, ui.hosts, settings.shortcuts) {
-                buildPaletteEntries(ui, settings, controller)
+            // ---- Modal Overlays --------------------------------------------
+            if (ui.showCommandPalette) {
+                val entries = remember(ui.workspace, ui.hosts, settings.shortcuts) {
+                    buildPaletteEntries(ui, controller)
+                }
+                CommandPaletteDialog(entries = entries, onDismiss = { controller.setShowCommandPalette(false) })
             }
-            CommandPaletteDialog(
-                entries = entries,
-                onDismiss = { controller.setShowCommandPalette(false) },
-            )
-        }
 
-        if (ui.showShortcutsSheet) {
-            ShortcutsAndRunesDialog(
-                shortcuts = settings.shortcuts,
-                onTrigger = { sc -> controller.sendTerminalText(sc.sequence) },
-                onAddShortcut = controller::addShortcut,
-                onDeleteShortcut = controller::deleteShortcut,
-                onDismiss = { controller.setShowShortcutsSheet(false) },
-            )
-        }
+            if (ui.showShortcutsSheet) {
+                ShortcutsAndRunesDialog(
+                    shortcuts = settings.shortcuts,
+                    onTrigger = { sc -> controller.sendTerminalText(sc.sequence) },
+                    onAddShortcut = controller::addShortcut,
+                    onDeleteShortcut = controller::deleteShortcut,
+                    onDismiss = { controller.setShowShortcutsSheet(false) },
+                )
+            }
 
-        if (ui.showDictationSheet) {
-            VoiceDictationDialog(
-                replacements = settings.dictationReplacements,
-                recentTranscriptions = settings.transcriptions,
-                onCommit = controller::commitDictationTranscript,
-                onDismiss = { controller.setShowDictationSheet(false) },
-            )
-        }
+            if (ui.showDictationSheet) {
+                VoiceDictationDialog(
+                    whisperState = ui.whisper,
+                    replacements = settings.dictationReplacements,
+                    recentTranscriptions = settings.transcriptions,
+                    onStartWhisperRecord = controller::startWhisperRecording,
+                    onStopWhisperRecord = controller::stopWhisperAndTranscribe,
+                    onDownloadWhisperPreset = controller::downloadWhisperPreset,
+                    onImportWhisperModel = { whisperModelPicker.launch("*/*") },
+                    onCommit = controller::commitDictationTranscript,
+                    onDismiss = { controller.setShowDictationSheet(false) },
+                )
+            }
 
-        if (ui.showMultiplexerSheet) {
-            MultiplexerPickerDialog(
-                sessions = ui.gateway.remoteSessions,
-                onAttach = controller::attachDiscoveredSession,
-                onDismiss = { controller.setShowMultiplexerSheet(false) },
-            )
-        }
+            if (ui.showMultiplexerSheet) {
+                MultiplexerPickerDialog(
+                    sessions = ui.gateway.remoteSessions,
+                    onAttach = controller::attachDiscoveredSession,
+                    onDismiss = { controller.setShowMultiplexerSheet(false) },
+                )
+            }
 
-        if (ui.showCopyScreenSheet) {
-            val addr = ui.workspace.focusedTerminalAddress()
-            val text = addr?.let { controller.emulatorFor(it).extractAllText() }.orEmpty()
-            CopyScreenDialog(
-                text = text,
-                onDismiss = { controller.setShowCopyScreenSheet(false) },
-                onCopied = { controller.toast("Copied terminal buffer") },
-            )
+            if (ui.showCopyScreenSheet) {
+                val addr = ui.workspace.focusedTerminalAddress()
+                val text = addr?.let { controller.emulatorFor(it).extractAllText() }.orEmpty()
+                CopyScreenDialog(
+                    text = text,
+                    onDismiss = { controller.setShowCopyScreenSheet(false) },
+                    onCopied = { controller.toast("Copied terminal buffer") },
+                )
+            }
+
+            // Interactive SSH Agent Sign Approval Modal
+            ui.pendingAgentSign?.let { signReq ->
+                AlertDialog(
+                    onDismissRequest = { controller.resolvePendingAgentSign(false) },
+                    title = { Text("SSH Agent Sign Request") },
+                    text = {
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text("Remote host ${signReq.remoteHost} requested an SSH agent signature.", fontSize = 13.sp)
+                            Text("Key: ${signReq.keyFingerprint}", fontSize = 11.sp, fontFamily = JetBrainsMonoFamily)
+                        }
+                    },
+                    confirmButton = { Button(onClick = { controller.resolvePendingAgentSign(true) }) { Text("Approve Sign") } },
+                    dismissButton = { TextButton(onClick = { controller.resolvePendingAgentSign(false) }) { Text("Deny") } },
+                )
+            }
         }
     }
 }
@@ -309,12 +410,11 @@ private fun HerdrTopBar(
     val activeSpace = ui.workspace.activeSpace()
     val activeTab = ui.workspace.activeTab()
     val inboxCount = ui.workspace.inboxAgents().size
+    val strings = LocalAppStrings.current
 
     Column(modifier = Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surface)) {
         Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 8.dp, vertical = 6.dp),
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
@@ -325,13 +425,8 @@ private fun HerdrTopBar(
             ) {
                 TopPill("☰", onClick = onOpenDrawer)
                 if (ui.destination != AppDestination.WORKSPACE) {
-                    TopPill("← Term", highlight = true, onClick = onBackToWorkspace)
-                    Text(
-                        text = ui.destination.title,
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                    )
+                    TopPill("← ${strings.terminal}", highlight = true, onClick = onBackToWorkspace)
+                    Text(ui.destination.title, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
                 } else {
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
@@ -357,25 +452,35 @@ private fun HerdrTopBar(
             }
 
             Row(horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically) {
+                // Live Mosh SSP Roaming Telemetry badge
+                ui.moshTelemetry?.let { t ->
+                    val badgeColor = when (t.state) {
+                        MoshUdpClient.LinkState.CONNECTED -> StatusColors.Done
+                        MoshUdpClient.LinkState.ROAMING -> StatusColors.Working
+                        MoshUdpClient.LinkState.OFFLINE -> StatusColors.Blocked
+                        MoshUdpClient.LinkState.CONNECTING -> MaterialTheme.colorScheme.primary
+                    }
+                    val label = when (t.state) {
+                        MoshUdpClient.LinkState.ROAMING -> "ROAM#${t.roamCount}"
+                        MoshUdpClient.LinkState.OFFLINE -> "OFFLINE"
+                        else -> "${t.srttMs}ms"
+                    }
+                    TopPill(label = label, badgeColor = badgeColor, onClick = {})
+                }
                 if (ui.destination == AppDestination.WORKSPACE) {
                     TopPill(
-                        label = if (ui.viewportMode == ViewportMode.TERMINAL) "Chat" else "Term",
+                        label = if (ui.viewportMode == ViewportMode.TERMINAL) strings.chat else strings.terminal,
                         highlight = ui.viewportMode == ViewportMode.CHAT,
                         onClick = onToggleViewportMode,
                     )
                 }
                 if (inboxCount > 0) {
-                    TopPill(
-                        label = "✦$inboxCount",
-                        badgeColor = StatusColors.Blocked,
-                        onClick = onOpenInbox,
-                    )
+                    TopPill(label = "✦$inboxCount", badgeColor = StatusColors.Blocked, onClick = onOpenInbox)
                 }
                 TopPill("^P", onClick = onOpenPalette)
             }
         }
 
-        // Tab & Pane Strip (aligned with hctui / herdr-app)
         if (ui.destination == AppDestination.WORKSPACE && activeSpace != null) {
             Row(
                 modifier = Modifier
@@ -415,16 +520,8 @@ private fun HerdrTopBar(
                 Spacer(Modifier.width(4.dp))
                 TopPill("⊟", onClick = onSplitH)
                 TopPill("⊞", onClick = onSplitV)
-                TopPill(
-                    label = if (activeTab?.zoomedPaneId != null) "⤡" else "⤢",
-                    highlight = activeTab?.zoomedPaneId != null,
-                    onClick = onToggleZoom,
-                )
-                TopPill(
-                    label = if (ui.observeOnly) "👁" else "⌨",
-                    highlight = ui.observeOnly,
-                    onClick = onToggleObserve,
-                )
+                TopPill(if (activeTab?.zoomedPaneId != null) "⤡" else "⤢", highlight = activeTab?.zoomedPaneId != null, onClick = onToggleZoom)
+                TopPill(if (ui.observeOnly) "👁" else "⌨", highlight = ui.observeOnly, onClick = onToggleObserve)
             }
         }
         HorizontalDivider(color = MaterialTheme.colorScheme.outline)
@@ -444,6 +541,7 @@ private fun WorkspaceViewport(
     onConsumeModifiers: () -> Unit,
     onPaste: () -> Unit,
     onUploadFile: () -> Unit,
+    onCaptureScreenshot: () -> Unit,
     onCopyWord: (String) -> Unit,
     onOpenDrawer: () -> Unit,
 ) {
@@ -452,7 +550,6 @@ private fun WorkspaceViewport(
     val clipboard = LocalClipboardManager.current
 
     Column(modifier = Modifier.fillMaxSize()) {
-        // Peek banner when viewing a worker terminal without its own pane
         ui.workspace.peekTerminalAddress?.let { peekAddr ->
             Row(
                 modifier = Modifier
@@ -462,19 +559,8 @@ private fun WorkspaceViewport(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text(
-                    text = "Peeking worker terminal: $peekAddr",
-                    fontSize = 11.sp,
-                    fontFamily = JetBrainsMonoFamily,
-                    color = MaterialTheme.colorScheme.primary,
-                )
-                Text(
-                    text = "Close Peek ×",
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.clickable(onClick = controller::closePeek),
-                )
+                Text("Peeking worker terminal: $peekAddr", fontSize = 11.sp, fontFamily = JetBrainsMonoFamily, color = MaterialTheme.colorScheme.primary)
+                Text("Close Peek ×", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.primary, modifier = Modifier.clickable(onClick = controller::closePeek))
             }
         }
 
@@ -500,9 +586,9 @@ private fun WorkspaceViewport(
                     },
                     onAttachFile = onUploadFile,
                     onOpenDictation = { controller.setShowDictationSheet(true) },
+                    onSyncJsonl = { controller.syncRemoteChatJsonl(focusedAddress) },
                 )
             } else if (ui.workspace.peekTerminalAddress != null || activeTab == null || activeTab.zoomedPaneId != null) {
-                // Single focused or zoomed terminal pane
                 val emu = controller.emulatorFor(focusedAddress)
                 TerminalCanvasView(
                     emulator = emu,
@@ -510,6 +596,8 @@ private fun WorkspaceViewport(
                     theme = theme,
                     fontSizeSp = settings.fontSizeSp,
                     lineHeightScale = settings.lineHeightScale,
+                    enableLigatures = settings.enableLigatures,
+                    customFontPath = settings.customFontPath,
                     cursorStyle = settings.cursorStyle,
                     ctrlArmed = ctrlState != StickyModifierState.OFF,
                     altArmed = altState != StickyModifierState.OFF,
@@ -525,7 +613,6 @@ private fun WorkspaceViewport(
                     onWordSelected = onCopyWord,
                 )
             } else {
-                // Render full Herdr split pane tree (Row / Column)!
                 PaneTreeRenderer(
                     node = activeTab.root,
                     focusedPaneId = activeTab.focusedPaneId,
@@ -540,23 +627,14 @@ private fun WorkspaceViewport(
                 )
             }
 
-            // Floating minimal pill in Zen Mode
             if (settings.zenModeEnabled) {
-                Row(
-                    modifier = Modifier
-                        .align(Alignment.TopEnd)
-                        .padding(8.dp),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
+                Row(modifier = Modifier.align(Alignment.TopEnd).padding(8.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     TopPill("☰", onClick = onOpenDrawer)
-                    TopPill("Exit Zen", highlight = true) {
-                        controller.updateSettings { it.copy(zenModeEnabled = false) }
-                    }
+                    TopPill("Exit Zen", highlight = true) { controller.updateSettings { it.copy(zenModeEnabled = false) } }
                 }
             }
         }
 
-        // Accessory Toolbar (shown in Terminal mode)
         if (ui.viewportMode == ViewportMode.TERMINAL && settings.showAccessoryToolbar) {
             HorizontalDivider(color = MaterialTheme.colorScheme.outline)
             AccessoryToolbar(
@@ -579,9 +657,11 @@ private fun WorkspaceViewport(
                 onArmRightClick = controller::toggleRightClickArmed,
                 onOpenDictation = { controller.setShowDictationSheet(true) },
                 onOpenShortcuts = { controller.setShowShortcutsSheet(true) },
+                onOpenDrawRune = { controller.setShowRuneDrawOverlay(true) },
                 onPaste = onPaste,
                 onUploadFile = onUploadFile,
                 onCopyScreen = { controller.setShowCopyScreenSheet(true) },
+                onCaptureScreenshot = onCaptureScreenshot,
                 onToggleZen = { controller.updateSettings { it.copy(zenModeEnabled = !it.zenModeEnabled) } },
             )
         }
@@ -631,17 +711,8 @@ private fun PaneTreeRenderer(
                         color = if (isFocused) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text(
-                            text = "⤢",
-                            fontSize = 11.sp,
-                            modifier = Modifier.clickable { controller.togglePaneZoom(node.pane.id) },
-                        )
-                        Text(
-                            text = "×",
-                            fontSize = 11.sp,
-                            color = StatusColors.Blocked,
-                            modifier = Modifier.clickable { controller.closePane(node.pane.id) },
-                        )
+                        Text("⤢", fontSize = 11.sp, modifier = Modifier.clickable { controller.togglePaneZoom(node.pane.id) })
+                        Text("×", fontSize = 11.sp, color = StatusColors.Blocked, modifier = Modifier.clickable { controller.closePane(node.pane.id) })
                     }
                 }
                 TerminalCanvasView(
@@ -650,6 +721,8 @@ private fun PaneTreeRenderer(
                     theme = theme,
                     fontSizeSp = settings.fontSizeSp,
                     lineHeightScale = settings.lineHeightScale,
+                    enableLigatures = settings.enableLigatures,
+                    customFontPath = settings.customFontPath,
                     cursorStyle = settings.cursorStyle,
                     ctrlArmed = ctrlArmed && isFocused,
                     altArmed = altArmed && isFocused,
@@ -673,16 +746,9 @@ private fun PaneTreeRenderer(
                     node.children.forEachIndexed { i, child ->
                         val weight = (node.sizes.getOrNull(i) as? HerdrDocument.PaneSize.Weight)?.value ?: 1f
                         PaneTreeRenderer(
-                            node = child,
-                            focusedPaneId = focusedPaneId,
-                            ui = ui,
-                            settings = settings,
-                            theme = theme,
-                            controller = controller,
-                            ctrlArmed = ctrlArmed,
-                            altArmed = altArmed,
-                            onConsumeModifiers = onConsumeModifiers,
-                            onCopyWord = onCopyWord,
+                            node = child, focusedPaneId = focusedPaneId, ui = ui, settings = settings,
+                            theme = theme, controller = controller, ctrlArmed = ctrlArmed, altArmed = altArmed,
+                            onConsumeModifiers = onConsumeModifiers, onCopyWord = onCopyWord,
                             modifier = Modifier.weight(weight.coerceAtLeast(0.2f)).fillMaxHeight(),
                         )
                     }
@@ -692,16 +758,9 @@ private fun PaneTreeRenderer(
                     node.children.forEachIndexed { i, child ->
                         val weight = (node.sizes.getOrNull(i) as? HerdrDocument.PaneSize.Weight)?.value ?: 1f
                         PaneTreeRenderer(
-                            node = child,
-                            focusedPaneId = focusedPaneId,
-                            ui = ui,
-                            settings = settings,
-                            theme = theme,
-                            controller = controller,
-                            ctrlArmed = ctrlArmed,
-                            altArmed = altArmed,
-                            onConsumeModifiers = onConsumeModifiers,
-                            onCopyWord = onCopyWord,
+                            node = child, focusedPaneId = focusedPaneId, ui = ui, settings = settings,
+                            theme = theme, controller = controller, ctrlArmed = ctrlArmed, altArmed = altArmed,
+                            onConsumeModifiers = onConsumeModifiers, onCopyWord = onCopyWord,
                             modifier = Modifier.weight(weight.coerceAtLeast(0.2f)).fillMaxWidth(),
                         )
                     }
@@ -760,7 +819,6 @@ private fun queryFileName(context: android.content.Context, uri: Uri): String? {
 
 private fun buildPaletteEntries(
     ui: HcUiState,
-    settings: AppSettings,
     controller: AppController,
 ): List<PaletteEntry> = buildList {
     add(PaletteEntry("cmd-tab-new", "New Tab", "Open a new terminal tab in active space", "tab.new") { controller.newTabInActiveSpace() })
@@ -774,16 +832,17 @@ private fun buildPaletteEntries(
     add(PaletteEntry("cmd-zen", "Toggle Zen Mode", "Hide chrome for distraction-free terminal", "view.zen") {
         controller.updateSettings { it.copy(zenModeEnabled = !it.zenModeEnabled) }
     })
-    add(PaletteEntry("cmd-voice", "Voice Dictation", "Dictate into terminal with word dictionary", "voice.mic") { controller.setShowDictationSheet(true) })
+    add(PaletteEntry("cmd-draw-rune", "Draw Gesture Rune", "Open stroke gesture canvas", "rune.draw") { controller.setShowRuneDrawOverlay(true) })
+    add(PaletteEntry("cmd-voice", "Voice Dictation (whisper.cpp)", "Offline whisper.cpp + dictionary", "voice.mic") { controller.setShowDictationSheet(true) })
     add(PaletteEntry("cmd-runes", "Shortcuts & Runes", "Send Herdr/tmux/Claude shortcuts or custom runes", "shortcuts") { controller.setShowShortcutsSheet(true) })
     add(PaletteEntry("cmd-mux", "Remote Herdr & tmux Picker", "Discover and attach remote sessions", "mux.pick") { controller.discoverRemoteMultiplexers() })
     add(PaletteEntry("cmd-inbox", "Open Agent Inbox", "View all Blocked & Done coding agents", "inbox") { controller.navigate(AppDestination.INBOX) })
     add(PaletteEntry("cmd-diff", "Open Git Diff Viewer", "Inspect unstaged diffs in active space", "diff") { controller.navigate(AppDestination.DIFF) })
     add(PaletteEntry("cmd-files", "Open Remote File Browser", "Browse & upload files via SFTP", "files") { controller.navigate(AppDestination.FILES) })
     add(PaletteEntry("cmd-preview", "Open Web Preview Browser", "Tunnel remote dev server via SSH port forward", "preview") { controller.navigate(AppDestination.WEB_PREVIEW) })
-    add(PaletteEntry("cmd-hosts", "Hosts & LAN Bonjour Scan", "Connect SSH/Herdr/tmux/Mosh/ET hosts", "hosts") { controller.navigate(AppDestination.HOSTS) })
-    add(PaletteEntry("cmd-keys", "SSH Keys & Host Pins", "Generate Ed25519 keys & manage known_hosts", "keys") { controller.navigate(AppDestination.SSH_KEYS) })
-    add(PaletteEntry("cmd-settings", "Settings & Themes", "11 themes, font size, gestures, dictionary", "settings") { controller.navigate(AppDestination.SETTINGS) })
+    add(PaletteEntry("cmd-hosts", "Hosts, QR Scan & LAN Discovery", "Connect Herdr/Mosh SSP/SSH/tmux/ET hosts", "hosts") { controller.navigate(AppDestination.HOSTS) })
+    add(PaletteEntry("cmd-keys", "SSH Keys & NFC YubiKey PIV", "Generate Ed25519 keys & scan NFC PIV cards", "keys") { controller.navigate(AppDestination.SSH_KEYS) })
+    add(PaletteEntry("cmd-settings", "Settings, Themes, Fonts & Icons", "Themes, ligatures, biometrics, language", "settings") { controller.navigate(AppDestination.SETTINGS) })
 
     ui.workspace.sortedAgents().forEach { agent ->
         add(

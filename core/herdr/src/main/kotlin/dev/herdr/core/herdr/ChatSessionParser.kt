@@ -40,6 +40,13 @@ data class ChatMessage(
     val attachments: List<String> = emptyList(),
 )
 
+data class SubagentActivity(
+    val id: String,
+    val label: String,
+    val status: String = "running",
+    val updatedAtMs: Long = System.currentTimeMillis(),
+)
+
 data class AgentChatSession(
     val terminalAddress: String,
     val agentApp: String = "claude-code",
@@ -48,6 +55,7 @@ data class AgentChatSession(
     val messages: List<ChatMessage> = emptyList(),
     val pendingApproval: ApprovalPrompt? = null,
     val contextUsagePercent: Int? = null,
+    val subagents: List<SubagentActivity> = emptyList(),
 )
 
 /**

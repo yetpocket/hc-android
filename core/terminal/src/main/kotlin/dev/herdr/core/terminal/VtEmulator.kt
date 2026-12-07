@@ -1,27 +1,27 @@
 package dev.herdr.core.terminal
 
+import java.io.ByteArrayOutputStream
+import java.io.Closeable
+import java.util.Base64
 import kotlin.math.max
 import kotlin.math.min
 
 /**
- * Full-featured VT100 / VT220 / xterm-256color / TrueColor (24-bit RGB) terminal emulator.
+ * Full-featured terminal emulator backed by native `libghostty.so` (Ghostty VT C API) on Android
+ * with an automatic pure-Kotlin VT100/VT220/xterm-256/TrueColor fallback on JVM hosts.
  *
  * Supports:
- * - UTF-8 streaming across arbitrary byte-chunk boundaries + East Asian / Emoji double-width cells
- * - SGR attributes: bold, dim, italic, underline, blink, inverse, hidden, strikethrough,
- *   16-color, 256-color, and 24-bit RGB fg/bg
- * - Primary & alternate screen buffers (`?1049h`/`?47h`), scrollback ring buffer (up to 4000 lines)
- * - Scroll regions (`DECSTBM`), insert/delete lines & chars, erase display/line, `DECSC`/`DECRC`
- * - DEC private modes: cursor visibility (`?25`), app cursor (`?1`), bracketed paste (`?2004`),
- *   mouse reporting (`?1000`, `?1002`, `?1003`, `?1006`), focus events (`?1004`), auto-wrap (`?7`)
- * - OSC 0/1/2 (title), OSC 7 (cwd), OSC 8 (hyperlinks), OSC 52 (clipboard),
- *   OSC 7501 (Herdr agent status), OSC 7577 (Herdr program resume)
+ * - Native `libghostty.so` VT state machine, reflow on resize, scrollback, TrueColor, graphemes
+ * - Kitty Graphics Protocol (`APC G...`) & Sixel (`DCS ... q`) inline image decoding & placement
+ * - OSC 0/1/2 (title), OSC 7 (cwd), OSC 8 (hyperlinks), OSC 52 (clipboard), OSC 7501 (Herdr status)
+ * - Scrollback, CJK/Emoji double-width chars, word selection, URL probing
  */
 class VtEmulator(
     cols: Int = 80,
     rows: Int = 24,
     private val maxScrollback: Int = 4000,
-) {
+) : Closeable {
+
     companion object {
         const val STYLE_BOLD: Int = 1 shl 0
         const val STYLE_DIM: Int = 1 shl 1
@@ -43,6 +43,18 @@ class VtEmulator(
         val bg: Int = TerminalTheme.COLOR_DEFAULT,
         val style: Int = 0,
         val hyperlink: String? = null,
+    )
+
+    data class InlineImage(
+        val id: String,
+        val col: Int,
+        val row: Int,
+        val colsSpan: Int,
+        val rowsSpan: Int,
+        val pngBytes: ByteArray? = null,
+        val rgbaPixels: IntArray? = null,
+        val pixelWidth: Int = 0,
+        val pixelHeight: Int = 0,
     )
 
     data class RowSnapshot(
@@ -71,6 +83,8 @@ class VtEmulator(
         val appCursorKeys: Boolean,
         val scrollbackCount: Int,
         val visibleRows: List<RowSnapshot>,
+        val images: List<InlineImage> = emptyList(),
+        val usingNativeGhostty: Boolean = false,
         val generation: Long,
     )
 
@@ -90,21 +104,19 @@ class VtEmulator(
         var wrapped: Boolean = false
 
         fun clear(bg: Int = TerminalTheme.COLOR_DEFAULT) {
-            val blank = Cell(bg = bg)
-            cells.fill(blank)
+            cells.fill(Cell(bg = bg))
             wrapped = false
         }
 
         fun resize(newCols: Int) {
             if (cells.size == newCols) return
-            val next = Array(newCols) { idx -> if (idx < cells.size) cells[idx] else Cell() }
-            cells = next
+            cells = Array(newCols) { idx -> if (idx < cells.size) cells[idx] else Cell() }
         }
 
         fun toSnapshot(): RowSnapshot = RowSnapshot(cells.copyOf(), wrapped)
     }
 
-    private enum class ParseState { GROUND, ESC, CSI, OSC, OSC_ESC, ESC_INTERMEDIATE, DCS }
+    private enum class ParseState { GROUND, ESC, CSI, OSC, OSC_ESC, ESC_INTERMEDIATE, DCS, DCS_ESC, APC, APC_ESC }
 
     private val lock = Any()
 
@@ -113,10 +125,26 @@ class VtEmulator(
     var rows: Int = rows.coerceAtLeast(4)
         private set
 
+    // Native libghostty.so handle (non-zero on Android ARM64 when libghostty.so is loaded)
+    private var nativeHandle: Long = if (GhosttyNativeBridge.isAvailable) {
+        runCatching { GhosttyNativeBridge.nativeCreate(this.cols, this.rows) }.getOrDefault(0L)
+    } else 0L
+
+    val isUsingNativeGhostty: Boolean get() = nativeHandle != 0L
+
+    // Reusable JNI snapshot buffers
+    private var jniCodepoints = IntArray(this.cols * this.rows)
+    private var jniFg = IntArray(this.cols * this.rows)
+    private var jniBg = IntArray(this.cols * this.rows)
+    private var jniStyle = IntArray(this.cols * this.rows)
+    private val jniMeta = IntArray(8)
+
+    // Pure Kotlin fallback / side-channel state (also decodes Kitty & Sixel inline images + OSC 8 hyperlinks)
     private var primaryGrid: Array<MutableRow> = Array(this.rows) { MutableRow(this.cols) }
     private var altGrid: Array<MutableRow> = Array(this.rows) { MutableRow(this.cols) }
     private var isAltScreen: Boolean = false
     private val scrollback = ArrayDeque<RowSnapshot>()
+    private val inlineImages = ArrayDeque<InlineImage>()
 
     private var cursorCol: Int = 0
     private var cursorRow: Int = 0
@@ -149,6 +177,9 @@ class VtEmulator(
     private var parseState: ParseState = ParseState.GROUND
     private val csiBuf = StringBuilder(32)
     private val oscBuf = StringBuilder(128)
+    private val dcsBuf = StringBuilder(256)
+    private val apcBuf = StringBuilder(256)
+    private val kittyChunkAccumulator = HashMap<String, ByteArrayOutputStream>()
     private var utf8Needed: Int = 0
     private var utf8CodePoint: Int = 0
 
@@ -156,6 +187,12 @@ class VtEmulator(
 
     fun feed(bytes: ByteArray, offset: Int = 0, length: Int = bytes.size) {
         synchronized(lock) {
+            if (nativeHandle != 0L && length > 0) {
+                GhosttyNativeBridge.nativeWrite(nativeHandle, bytes, offset, length)
+                GhosttyNativeBridge.nativePollProgramStatus(nativeHandle)?.let { payload ->
+                    dispatchHerdrStatusPayload(payload)
+                }
+            }
             for (i in offset until (offset + length)) {
                 processByte(bytes[i].toInt() and 0xFF)
             }
@@ -167,11 +204,14 @@ class VtEmulator(
         feed(text.toByteArray(Charsets.UTF_8))
     }
 
-    fun resize(newCols: Int, newRows: Int) {
+    fun resize(newCols: Int, newRows: Int, cellWidthPx: Int = 16, cellHeightPx: Int = 32) {
         synchronized(lock) {
             val c = newCols.coerceAtLeast(10)
             val r = newRows.coerceAtLeast(4)
             if (c == cols && r == rows) return
+            if (nativeHandle != 0L) {
+                GhosttyNativeBridge.nativeResize(nativeHandle, c, r, cellWidthPx, cellHeightPx)
+            }
             primaryGrid = resizeGrid(primaryGrid, c, r)
             altGrid = resizeGrid(altGrid, c, r)
             cols = c
@@ -185,11 +225,34 @@ class VtEmulator(
         }
     }
 
+    fun scrollNativeViewport(deltaRows: Int) {
+        synchronized(lock) {
+            if (nativeHandle != 0L) {
+                GhosttyNativeBridge.nativeScrollDelta(nativeHandle, deltaRows)
+                generation++
+            }
+        }
+    }
+
+    fun scrollNativeBottom() {
+        synchronized(lock) {
+            if (nativeHandle != 0L) {
+                GhosttyNativeBridge.nativeScrollBottom(nativeHandle)
+                generation++
+            }
+        }
+    }
+
     fun reset() {
         synchronized(lock) {
+            if (nativeHandle != 0L) {
+                GhosttyNativeBridge.nativeReset(nativeHandle)
+            }
             primaryGrid = Array(rows) { MutableRow(cols) }
             altGrid = Array(rows) { MutableRow(cols) }
             scrollback.clear()
+            inlineImages.clear()
+            kittyChunkAccumulator.clear()
             isAltScreen = false
             cursorCol = 0
             cursorRow = 0
@@ -210,17 +273,70 @@ class VtEmulator(
         }
     }
 
-    /**
-     * Captures a consistent snapshot at [scrollOffsetLines] lines above the live bottom (0 = live).
-     */
     fun snapshot(scrollOffsetLines: Int = 0): ScreenSnapshot = synchronized(lock) {
+        if (nativeHandle != 0L && scrollOffsetLines == 0) {
+            val needed = cols * rows
+            if (jniCodepoints.size < needed) {
+                jniCodepoints = IntArray(needed)
+                jniFg = IntArray(needed)
+                jniBg = IntArray(needed)
+                jniStyle = IntArray(needed)
+            }
+            val ok = GhosttyNativeBridge.nativeSnapshot(
+                nativeHandle,
+                jniCodepoints,
+                jniFg,
+                jniBg,
+                jniStyle,
+                jniMeta,
+            )
+            if (ok) {
+                val nCols = jniMeta[0].coerceAtLeast(1)
+                val nRows = jniMeta[1].coerceAtLeast(1)
+                val outRows = ArrayList<RowSnapshot>(nRows)
+                for (r in 0 until nRows) {
+                    val fallbackRow = if (r < grid.size) grid[r] else null
+                    val cells = Array(nCols) { c ->
+                        val idx = r * nCols + c
+                        val link = if (fallbackRow != null && c < fallbackRow.cells.size) fallbackRow.cells[c].hyperlink else null
+                        Cell(
+                            codePoint = jniCodepoints[idx],
+                            fg = jniFg[idx],
+                            bg = jniBg[idx],
+                            style = jniStyle[idx],
+                            hyperlink = link,
+                        )
+                    }
+                    outRows += RowSnapshot(cells)
+                }
+                val nativeTitle = GhosttyNativeBridge.nativeGetTitle(nativeHandle).ifEmpty { title }
+                val nativePwd = GhosttyNativeBridge.nativeGetPwd(nativeHandle).ifEmpty { cwd }
+                return ScreenSnapshot(
+                    cols = nCols,
+                    rows = nRows,
+                    cursorCol = jniMeta[2],
+                    cursorRow = jniMeta[3],
+                    cursorVisible = jniMeta[4] != 0,
+                    title = nativeTitle,
+                    cwd = nativePwd,
+                    isAltScreen = jniMeta[5] != 0,
+                    mouseTracking = jniMeta[6] != 0,
+                    bracketedPaste = bracketedPaste,
+                    appCursorKeys = appCursorKeys,
+                    scrollbackCount = max(jniMeta[7], scrollback.size),
+                    visibleRows = outRows,
+                    images = inlineImages.toList(),
+                    usingNativeGhostty = true,
+                    generation = generation,
+                )
+            }
+        }
+
         val maxOffset = if (isAltScreen) 0 else scrollback.size
         val offset = scrollOffsetLines.coerceIn(0, maxOffset)
         val outRows = ArrayList<RowSnapshot>(rows)
         if (offset == 0 || isAltScreen) {
-            for (r in 0 until rows) {
-                outRows += grid[r].toSnapshot()
-            }
+            for (r in 0 until rows) outRows += grid[r].toSnapshot()
         } else {
             val totalScrollback = scrollback.size
             val startIndex = totalScrollback - offset
@@ -230,9 +346,7 @@ class VtEmulator(
                     outRows += scrollback[idx]
                 } else {
                     val gridRow = idx - totalScrollback
-                    if (gridRow in 0 until rows) {
-                        outRows += primaryGrid[gridRow].toSnapshot()
-                    }
+                    if (gridRow in 0 until rows) outRows += primaryGrid[gridRow].toSnapshot()
                 }
             }
         }
@@ -250,6 +364,8 @@ class VtEmulator(
             appCursorKeys = appCursorKeys,
             scrollbackCount = if (isAltScreen) 0 else scrollback.size,
             visibleRows = outRows,
+            images = inlineImages.toList(),
+            usingNativeGhostty = nativeHandle != 0L,
             generation = generation,
         )
     }
@@ -257,13 +373,9 @@ class VtEmulator(
     fun extractAllText(includeScrollback: Boolean = true): String = synchronized(lock) {
         val sb = StringBuilder()
         if (includeScrollback && !isAltScreen) {
-            for (row in scrollback) {
-                sb.appendLine(row.asText())
-            }
+            for (row in scrollback) sb.appendLine(row.asText())
         }
-        for (r in 0 until rows) {
-            sb.appendLine(grid[r].toSnapshot().asText())
-        }
+        for (r in 0 until rows) sb.appendLine(grid[r].toSnapshot().asText())
         sb.toString().trimEnd()
     }
 
@@ -297,15 +409,23 @@ class VtEmulator(
         text.substring(start, end + 1)
     }
 
+    override fun close() {
+        synchronized(lock) {
+            if (nativeHandle != 0L) {
+                GhosttyNativeBridge.nativeDestroy(nativeHandle)
+                nativeHandle = 0L
+            }
+        }
+    }
+
+    // ---- VT Parser (fallback + Kitty Graphics / Sixel / OSC side-channel) --
+
     private fun processByte(b: Int) {
-        // UTF-8 decoder for multi-byte sequences
         if (utf8Needed > 0) {
             if ((b and 0xC0) == 0x80) {
                 utf8CodePoint = (utf8CodePoint shl 6) or (b and 0x3F)
                 utf8Needed--
-                if (utf8Needed == 0) {
-                    processCodePoint(utf8CodePoint)
-                }
+                if (utf8Needed == 0) processCodePoint(utf8CodePoint)
                 return
             } else {
                 utf8Needed = 0
@@ -325,9 +445,7 @@ class VtEmulator(
         when (parseState) {
             ParseState.GROUND -> handleGround(cp)
             ParseState.ESC -> handleEsc(cp)
-            ParseState.ESC_INTERMEDIATE -> {
-                if (cp in 0x30..0x7E) parseState = ParseState.GROUND
-            }
+            ParseState.ESC_INTERMEDIATE -> if (cp in 0x30..0x7E) parseState = ParseState.GROUND
             ParseState.CSI -> handleCsi(cp)
             ParseState.OSC -> handleOsc(cp)
             ParseState.OSC_ESC -> {
@@ -341,7 +459,44 @@ class VtEmulator(
                 }
             }
             ParseState.DCS -> {
-                if (cp == 0x1B || cp == 0x07) parseState = ParseState.GROUND
+                if (cp == 0x1B) parseState = ParseState.DCS_ESC
+                else if (cp == 0x07) {
+                    dispatchDcs(dcsBuf.toString())
+                    dcsBuf.clear()
+                    parseState = ParseState.GROUND
+                } else if (dcsBuf.length < 512_000) {
+                    dcsBuf.appendCodePoint(cp)
+                }
+            }
+            ParseState.DCS_ESC -> {
+                if (cp == '\\'.code) {
+                    dispatchDcs(dcsBuf.toString())
+                    dcsBuf.clear()
+                    parseState = ParseState.GROUND
+                } else {
+                    dcsBuf.clear()
+                    parseState = ParseState.GROUND
+                }
+            }
+            ParseState.APC -> {
+                if (cp == 0x1B) parseState = ParseState.APC_ESC
+                else if (cp == 0x07) {
+                    dispatchApc(apcBuf.toString())
+                    apcBuf.clear()
+                    parseState = ParseState.GROUND
+                } else if (apcBuf.length < 1_048_576) {
+                    apcBuf.appendCodePoint(cp)
+                }
+            }
+            ParseState.APC_ESC -> {
+                if (cp == '\\'.code) {
+                    dispatchApc(apcBuf.toString())
+                    apcBuf.clear()
+                    parseState = ParseState.GROUND
+                } else {
+                    apcBuf.clear()
+                    parseState = ParseState.GROUND
+                }
             }
         }
     }
@@ -350,21 +505,12 @@ class VtEmulator(
         when (cp) {
             0x00 -> return
             0x07 -> callbacks.onBell?.invoke()
-            0x08 -> {
-                wrapPending = false
-                if (cursorCol > 0) cursorCol--
-            }
-            0x09 -> {
-                wrapPending = false
-                cursorCol = min(cols - 1, ((cursorCol / 8) + 1) * 8)
-            }
+            0x08 -> { wrapPending = false; if (cursorCol > 0) cursorCol-- }
+            0x09 -> { wrapPending = false; cursorCol = min(cols - 1, ((cursorCol / 8) + 1) * 8) }
             0x0A, 0x0B, 0x0C -> lineFeed()
-            0x0D -> {
-                wrapPending = false
-                cursorCol = 0
-            }
-            0x0E, 0x0F -> return // SO/SI
-            0x18, 0x1A -> parseState = ParseState.GROUND // CAN/SUB
+            0x0D -> { wrapPending = false; cursorCol = 0 }
+            0x0E, 0x0F -> return
+            0x18, 0x1A -> parseState = ParseState.GROUND
             0x1B -> parseState = ParseState.ESC
             0x7F -> return
             else -> if (cp >= 0x20) putPrintable(cp)
@@ -375,7 +521,8 @@ class VtEmulator(
         when (cp) {
             '['.code -> { csiBuf.clear(); parseState = ParseState.CSI }
             ']'.code -> { oscBuf.clear(); parseState = ParseState.OSC }
-            'P'.code -> parseState = ParseState.DCS
+            'P'.code -> { dcsBuf.clear(); parseState = ParseState.DCS }
+            '_'.code -> { apcBuf.clear(); parseState = ParseState.APC }
             '7'.code -> { savedCol = cursorCol; savedRow = cursorRow; parseState = ParseState.GROUND }
             '8'.code -> {
                 cursorCol = savedCol.coerceIn(0, cols - 1)
@@ -417,6 +564,168 @@ class VtEmulator(
         }
     }
 
+    /**
+     * Decodes Kitty Graphics Protocol (`ESC _ G <k=v,...>;<base64> ESC \`) PNG/RGBA image placements.
+     */
+    private fun dispatchApc(raw: String) {
+        if (!raw.startsWith("G")) return
+        val body = raw.drop(1)
+        val semi = body.indexOf(';')
+        val header = if (semi >= 0) body.substring(0, semi) else body
+        val b64 = if (semi >= 0) body.substring(semi + 1) else ""
+        val kv = header.split(',').mapNotNull { part ->
+            val eq = part.indexOf('=')
+            if (eq > 0) part.substring(0, eq) to part.substring(eq + 1) else null
+        }.toMap()
+
+        val action = kv["a"] ?: "t"
+        if (action == "d") {
+            inlineImages.clear()
+            return
+        }
+        val id = kv["i"] ?: "kitty-${inlineImages.size + 1}"
+        val more = kv["m"] == "1"
+        val format = kv["f"]?.toIntOrNull() ?: 32 // 100=PNG, 32=RGBA, 24=RGB
+        val decodedChunk = if (b64.isNotEmpty()) runCatching { Base64.getDecoder().decode(b64) }.getOrNull() else null
+
+        val acc = kittyChunkAccumulator.getOrPut(id) { ByteArrayOutputStream() }
+        if (decodedChunk != null) acc.write(decodedChunk)
+        if (more) return
+
+        val payload = kittyChunkAccumulator.remove(id)?.toByteArray() ?: return
+        if (payload.isEmpty()) return
+
+        val spanCols = kv["c"]?.toIntOrNull()?.coerceIn(1, cols) ?: min(24, cols - cursorCol)
+        val spanRows = kv["r"]?.toIntOrNull()?.coerceIn(1, rows) ?: 6
+        val placement = if (format == 100) {
+            InlineImage(id = id, col = cursorCol, row = cursorRow, colsSpan = spanCols, rowsSpan = spanRows, pngBytes = payload)
+        } else {
+            val w = kv["s"]?.toIntOrNull() ?: 1
+            val h = kv["v"]?.toIntOrNull() ?: 1
+            val pixels = decodeRawRgbOrRgba(payload, w, h, hasAlpha = (format == 32))
+            InlineImage(id = id, col = cursorCol, row = cursorRow, colsSpan = spanCols, rowsSpan = spanRows, rgbaPixels = pixels, pixelWidth = w, pixelHeight = h)
+        }
+        if (inlineImages.size >= 16) inlineImages.removeFirst()
+        inlineImages.addLast(placement)
+    }
+
+    /**
+     * Decodes Sixel (`ESC P ... q <sixel-data> ESC \`) graphics into an RGBA inline image placement.
+     */
+    private fun dispatchDcs(raw: String) {
+        val qIdx = raw.indexOf('q')
+        if (qIdx < 0) return
+        val data = raw.substring(qIdx + 1)
+        if (data.isEmpty()) return
+        val img = decodeSixel(data, cursorCol, cursorRow, cols, rows) ?: return
+        if (inlineImages.size >= 16) inlineImages.removeFirst()
+        inlineImages.addLast(img)
+    }
+
+    private fun decodeRawRgbOrRgba(bytes: ByteArray, w: Int, h: Int, hasAlpha: Boolean): IntArray {
+        val stride = if (hasAlpha) 4 else 3
+        val count = (w * h).coerceAtMost(bytes.size / stride)
+        return IntArray(count) { i ->
+            val off = i * stride
+            val r = bytes[off].toInt() and 0xFF
+            val g = bytes[off + 1].toInt() and 0xFF
+            val b = bytes[off + 2].toInt() and 0xFF
+            val a = if (hasAlpha) bytes[off + 3].toInt() and 0xFF else 0xFF
+            (a shl 24) or (r shl 16) or (g shl 8) or b
+        }
+    }
+
+    private fun decodeSixel(data: String, col: Int, row: Int, maxCols: Int, maxRows: Int): InlineImage? {
+        val palette = HashMap<Int, Int>().apply {
+            put(0, 0xFF000000.toInt())
+            put(1, 0xFF3366CC.toInt())
+            put(2, 0xFFCC3333.toInt())
+            put(3, 0xFF33CC33.toInt())
+        }
+        var curColor = 0xFF7AA2F7.toInt()
+        var x = 0
+        var y = 0
+        var maxX = 0
+        val pixels = HashMap<Long, Int>()
+
+        var i = 0
+        while (i < data.length) {
+            val ch = data[i++]
+            when (ch) {
+                '$' -> x = 0
+                '-' -> { x = 0; y += 6 }
+                '#' -> {
+                    val start = i
+                    while (i < data.length && (data[i].isDigit() || data[i] == ';')) i++
+                    val parts = data.substring(start, i).split(';').mapNotNull { it.toIntOrNull() }
+                    if (parts.isNotEmpty()) {
+                        val reg = parts[0]
+                        if (parts.size >= 5 && parts[1] == 2) {
+                            val r = (parts[2] * 255 / 100).coerceIn(0, 255)
+                            val g = (parts[3] * 255 / 100).coerceIn(0, 255)
+                            val b = (parts[4] * 255 / 100).coerceIn(0, 255)
+                            palette[reg] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+                        }
+                        curColor = palette[reg] ?: curColor
+                    }
+                }
+                '!' -> {
+                    var rep = 0
+                    while (i < data.length && data[i].isDigit()) {
+                        rep = rep * 10 + (data[i++].code - '0'.code)
+                    }
+                    if (i < data.length) {
+                        val bits = data[i++].code - 63
+                        if (bits in 0..63) {
+                            repeat(rep.coerceIn(1, 2048)) {
+                                for (bit in 0 until 6) {
+                                    if ((bits and (1 shl bit)) != 0) {
+                                        pixels[((y + bit).toLong() shl 16) or x.toLong()] = curColor
+                                    }
+                                }
+                                x++
+                                if (x > maxX) maxX = x
+                            }
+                        }
+                    }
+                }
+                else -> {
+                    val bits = ch.code - 63
+                    if (bits in 0..63) {
+                        for (bit in 0 until 6) {
+                            if ((bits and (1 shl bit)) != 0) {
+                                pixels[((y + bit).toLong() shl 16) or x.toLong()] = curColor
+                            }
+                        }
+                        x++
+                        if (x > maxX) maxX = x
+                    }
+                }
+            }
+        }
+        val width = maxX.coerceIn(1, 1024)
+        val height = (y + 6).coerceIn(1, 1024)
+        if (pixels.isEmpty()) return null
+        val arr = IntArray(width * height)
+        for ((k, c) in pixels) {
+            val py = (k ushr 16).toInt()
+            val px = (k and 0xFFFF).toInt()
+            if (px in 0 until width && py in 0 until height) {
+                arr[py * width + px] = c
+            }
+        }
+        return InlineImage(
+            id = "sixel-${inlineImages.size + 1}",
+            col = col,
+            row = row,
+            colsSpan = ((width + 9) / 10).coerceIn(2, maxCols),
+            rowsSpan = ((height + 19) / 20).coerceIn(1, maxRows),
+            rgbaPixels = arr,
+            pixelWidth = width,
+            pixelHeight = height,
+        )
+    }
+
     private fun dispatchOsc(raw: String) {
         val sep = raw.indexOf(';')
         if (sep < 0) return
@@ -446,25 +755,25 @@ class VtEmulator(
                     val b64 = payload.substring(semi + 1)
                     if (b64 != "?") {
                         runCatching {
-                            val decoded = java.util.Base64.getDecoder().decode(b64).decodeToString()
-                            callbacks.onClipboardCopy?.invoke(decoded)
+                            callbacks.onClipboardCopy?.invoke(Base64.getDecoder().decode(b64).decodeToString())
                         }
                     }
                 }
             }
-            7501 -> {
-                // Herdr OSC 7501 agent status report (JSON or bare word)
-                val trimmed = payload.trim()
-                if (trimmed.startsWith("{")) {
-                    val stateMatch = Regex(""""state"\s*:\s*"([^"]+)"""").find(trimmed)
-                    val appMatch = Regex(""""app"\s*:\s*"([^"]+)"""").find(trimmed)
-                    stateMatch?.groupValues?.get(1)?.let { st ->
-                        callbacks.onHerdrStatus?.invoke(st, appMatch?.groupValues?.get(1))
-                    }
-                } else if (trimmed.isNotEmpty()) {
-                    callbacks.onHerdrStatus?.invoke(trimmed, null)
-                }
+            7501 -> dispatchHerdrStatusPayload(payload)
+        }
+    }
+
+    private fun dispatchHerdrStatusPayload(payload: String) {
+        val trimmed = payload.trim()
+        if (trimmed.startsWith("{")) {
+            val stateMatch = Regex(""""state"\s*:\s*"([^"]+)"""").find(trimmed)
+            val appMatch = Regex(""""app"\s*:\s*"([^"]+)"""").find(trimmed)
+            stateMatch?.groupValues?.get(1)?.let { st ->
+                callbacks.onHerdrStatus?.invoke(st, appMatch?.groupValues?.get(1))
             }
+        } else if (trimmed.isNotEmpty()) {
+            callbacks.onHerdrStatus?.invoke(trimmed, null)
         }
     }
 
@@ -526,28 +835,17 @@ class VtEmulator(
             }
             'm' -> applySgr(if (params.isEmpty()) listOf(0) else params)
             'n' -> {
-                if (pZero(0) == 6) {
-                    callbacks.onReply?.invoke("\u001B[${cursorRow + 1};${cursorCol + 1}R".toByteArray())
-                } else if (pZero(0) == 5) {
-                    callbacks.onReply?.invoke("\u001B[0n".toByteArray())
-                }
+                if (pZero(0) == 6) callbacks.onReply?.invoke("\u001B[${cursorRow + 1};${cursorCol + 1}R".toByteArray())
+                else if (pZero(0) == 5) callbacks.onReply?.invoke("\u001B[0n".toByteArray())
             }
-            'c' -> {
-                if (!isSecondary) {
-                    callbacks.onReply?.invoke("\u001B[?62;c".toByteArray())
-                }
-            }
+            'c' -> if (!isSecondary) callbacks.onReply?.invoke("\u001B[?62;c".toByteArray())
         }
     }
 
     private fun setDecMode(mode: Int, enabled: Boolean) {
         when (mode) {
             1 -> appCursorKeys = enabled
-            6 -> {
-                originMode = enabled
-                cursorRow = if (enabled) scrollTop else 0
-                cursorCol = 0
-            }
+            6 -> { originMode = enabled; cursorRow = if (enabled) scrollTop else 0; cursorCol = 0 }
             7 -> autoWrap = enabled
             25 -> cursorVisible = enabled
             47, 1047 -> switchAltScreen(enabled, saveCursor = false)
@@ -561,21 +859,12 @@ class VtEmulator(
     private fun switchAltScreen(enter: Boolean, saveCursor: Boolean) {
         if (enter == isAltScreen) return
         if (enter) {
-            if (saveCursor) {
-                savedAltCol = cursorCol
-                savedAltRow = cursorRow
-            }
+            if (saveCursor) { savedAltCol = cursorCol; savedAltRow = cursorRow }
             isAltScreen = true
             altGrid.forEach { it.clear() }
-            cursorCol = 0
-            cursorRow = 0
-            scrollTop = 0
-            scrollBottom = rows - 1
-            wrapPending = false
+            cursorCol = 0; cursorRow = 0; scrollTop = 0; scrollBottom = rows - 1; wrapPending = false
         } else {
-            isAltScreen = false
-            scrollTop = 0
-            scrollBottom = rows - 1
+            isAltScreen = false; scrollTop = 0; scrollBottom = rows - 1
             if (saveCursor) {
                 cursorCol = savedAltCol.coerceIn(0, cols - 1)
                 cursorRow = savedAltRow.coerceIn(0, rows - 1)
@@ -607,25 +896,15 @@ class VtEmulator(
                 in 30..37 -> curFg = TerminalTheme.encodeIndexed(code - 30)
                 38 -> {
                     val mode = params.getOrNull(i + 1)
-                    if (mode == 5 && i + 2 < params.size) {
-                        curFg = TerminalTheme.encodeIndexed(params[i + 2])
-                        i += 2
-                    } else if (mode == 2 && i + 4 < params.size) {
-                        curFg = TerminalTheme.encodeRgb(params[i + 2], params[i + 3], params[i + 4])
-                        i += 4
-                    }
+                    if (mode == 5 && i + 2 < params.size) { curFg = TerminalTheme.encodeIndexed(params[i + 2]); i += 2 }
+                    else if (mode == 2 && i + 4 < params.size) { curFg = TerminalTheme.encodeRgb(params[i + 2], params[i + 3], params[i + 4]); i += 4 }
                 }
                 39 -> curFg = TerminalTheme.COLOR_DEFAULT
                 in 40..47 -> curBg = TerminalTheme.encodeIndexed(code - 40)
                 48 -> {
                     val mode = params.getOrNull(i + 1)
-                    if (mode == 5 && i + 2 < params.size) {
-                        curBg = TerminalTheme.encodeIndexed(params[i + 2])
-                        i += 2
-                    } else if (mode == 2 && i + 4 < params.size) {
-                        curBg = TerminalTheme.encodeRgb(params[i + 2], params[i + 3], params[i + 4])
-                        i += 4
-                    }
+                    if (mode == 5 && i + 2 < params.size) { curBg = TerminalTheme.encodeIndexed(params[i + 2]); i += 2 }
+                    else if (mode == 2 && i + 4 < params.size) { curBg = TerminalTheme.encodeRgb(params[i + 2], params[i + 3], params[i + 4]); i += 4 }
                 }
                 49 -> curBg = TerminalTheme.COLOR_DEFAULT
                 in 90..97 -> curFg = TerminalTheme.encodeIndexed(code - 90 + 8)
@@ -639,11 +918,7 @@ class VtEmulator(
         val width = charWidth(cp)
         if (width == 0) return
         if (wrapPending) {
-            if (autoWrap) {
-                grid[cursorRow].wrapped = true
-                cursorCol = 0
-                lineFeed()
-            }
+            if (autoWrap) { grid[cursorRow].wrapped = true; cursorCol = 0; lineFeed() }
             wrapPending = false
         }
         if (width == 2 && cursorCol == cols - 1) {
@@ -652,75 +927,49 @@ class VtEmulator(
                 grid[cursorRow].wrapped = true
                 cursorCol = 0
                 lineFeed()
-            } else {
-                cursorCol = cols - 2
-            }
+            } else cursorCol = cols - 2
         }
         val rowCells = grid[cursorRow].cells
         rowCells[cursorCol] = Cell(
-            codePoint = cp,
-            fg = curFg,
-            bg = curBg,
+            codePoint = cp, fg = curFg, bg = curBg,
             style = curStyle or (if (width == 2) STYLE_WIDE_LEAD else 0),
             hyperlink = curHyperlink,
         )
         if (width == 2 && cursorCol + 1 < cols) {
             rowCells[cursorCol + 1] = Cell(
-                codePoint = 0,
-                fg = curFg,
-                bg = curBg,
-                style = curStyle or STYLE_WIDE_TAIL,
-                hyperlink = curHyperlink,
+                codePoint = 0, fg = curFg, bg = curBg,
+                style = curStyle or STYLE_WIDE_TAIL, hyperlink = curHyperlink,
             )
         }
-        if (cursorCol + width >= cols) {
-            cursorCol = cols - 1
-            wrapPending = true
-        } else {
-            cursorCol += width
-        }
+        if (cursorCol + width >= cols) { cursorCol = cols - 1; wrapPending = true } else cursorCol += width
     }
 
     private fun lineFeed() {
         wrapPending = false
-        if (cursorRow == scrollBottom) {
-            scrollUp(1)
-        } else if (cursorRow < rows - 1) {
-            cursorRow++
-        }
+        if (cursorRow == scrollBottom) scrollUp(1) else if (cursorRow < rows - 1) cursorRow++
     }
 
     private fun reverseIndex() {
         wrapPending = false
-        if (cursorRow == scrollTop) {
-            scrollDown(1)
-        } else if (cursorRow > 0) {
-            cursorRow--
-        }
+        if (cursorRow == scrollTop) scrollDown(1) else if (cursorRow > 0) cursorRow--
     }
 
     private fun scrollUp(count: Int) {
-        val n = count.coerceAtLeast(1)
         val g = grid
-        repeat(n) {
+        repeat(count.coerceAtLeast(1)) {
             if (!isAltScreen && scrollTop == 0 && scrollBottom == rows - 1) {
                 if (scrollback.size >= maxScrollback) scrollback.removeFirst()
                 scrollback.addLast(g[0].toSnapshot())
             }
-            for (r in scrollTop until scrollBottom) {
-                g[r] = g[r + 1]
-            }
+            for (r in scrollTop until scrollBottom) g[r] = g[r + 1]
             g[scrollBottom] = MutableRow(cols).apply { clear(curBg) }
         }
     }
 
     private fun scrollDown(count: Int) {
-        val n = count.coerceAtLeast(1)
         val g = grid
-        repeat(n) {
-            for (r in scrollBottom downTo scrollTop + 1) {
-                g[r] = g[r - 1]
-            }
+        repeat(count.coerceAtLeast(1)) {
+            for (r in scrollBottom downTo scrollTop + 1) g[r] = g[r - 1]
             g[scrollTop] = MutableRow(cols).apply { clear(curBg) }
         }
     }
@@ -728,18 +977,9 @@ class VtEmulator(
     private fun eraseDisplay(mode: Int) {
         val g = grid
         when (mode) {
-            0 -> {
-                eraseLine(0)
-                for (r in (cursorRow + 1) until rows) g[r].clear(curBg)
-            }
-            1 -> {
-                for (r in 0 until cursorRow) g[r].clear(curBg)
-                eraseLine(1)
-            }
-            2, 3 -> {
-                if (mode == 3 && !isAltScreen) scrollback.clear()
-                for (r in 0 until rows) g[r].clear(curBg)
-            }
+            0 -> { eraseLine(0); for (r in (cursorRow + 1) until rows) g[r].clear(curBg) }
+            1 -> { for (r in 0 until cursorRow) g[r].clear(curBg); eraseLine(1) }
+            2, 3 -> { if (mode == 3 && !isAltScreen) scrollback.clear(); for (r in 0 until rows) g[r].clear(curBg) }
         }
     }
 
@@ -755,26 +995,18 @@ class VtEmulator(
 
     private fun insertLines(count: Int) {
         if (cursorRow !in scrollTop..scrollBottom) return
-        val savedTop = scrollTop
-        scrollTop = cursorRow
-        scrollDown(count)
-        scrollTop = savedTop
+        val saved = scrollTop; scrollTop = cursorRow; scrollDown(count); scrollTop = saved
     }
 
     private fun deleteLines(count: Int) {
         if (cursorRow !in scrollTop..scrollBottom) return
-        val savedTop = scrollTop
-        scrollTop = cursorRow
-        scrollUp(count)
-        scrollTop = savedTop
+        val saved = scrollTop; scrollTop = cursorRow; scrollUp(count); scrollTop = saved
     }
 
     private fun insertChars(count: Int) {
         val n = count.coerceIn(1, cols - cursorCol)
         val cells = grid[cursorRow].cells
-        for (c in (cols - 1) downTo (cursorCol + n)) {
-            cells[c] = cells[c - n]
-        }
+        for (c in (cols - 1) downTo (cursorCol + n)) cells[c] = cells[c - n]
         val blank = Cell(bg = curBg)
         for (c in cursorCol until (cursorCol + n)) cells[c] = blank
     }
@@ -782,9 +1014,7 @@ class VtEmulator(
     private fun deleteChars(count: Int) {
         val n = count.coerceIn(1, cols - cursorCol)
         val cells = grid[cursorRow].cells
-        for (c in cursorCol until (cols - n)) {
-            cells[c] = cells[c + n]
-        }
+        for (c in cursorCol until (cols - n)) cells[c] = cells[c + n]
         val blank = Cell(bg = curBg)
         for (c in (cols - n) until cols) cells[c] = blank
     }
@@ -796,34 +1026,19 @@ class VtEmulator(
         for (c in cursorCol until (cursorCol + n)) cells[c] = blank
     }
 
-    private fun resizeGrid(old: Array<MutableRow>, newCols: Int, newRows: Int): Array<MutableRow> {
-        val next = Array(newRows) { r ->
-            if (r < old.size) {
-                old[r].apply { resize(newCols) }
-            } else {
-                MutableRow(newCols)
-            }
-        }
-        return next
-    }
+    private fun resizeGrid(old: Array<MutableRow>, newCols: Int, newRows: Int): Array<MutableRow> =
+        Array(newRows) { r -> if (r < old.size) old[r].apply { resize(newCols) } else MutableRow(newCols) }
 
     private fun charWidth(cp: Int): Int {
         if (cp == 0 || cp < 0x20 || (cp in 0x7F..0x9F)) return 0
-        // Zero-width combining marks & variation selectors
         if (cp in 0x0300..0x036F || cp in 0xFE00..0xFE0F || cp == 0x200D) return 0
-        // CJK, Hangul, Katakana, Hiragana, Fullwidth, Emoji
         val wide = cp >= 0x1100 && (
-            cp <= 0x115F ||
-                cp == 0x2329 || cp == 0x232A ||
+            cp <= 0x115F || cp == 0x2329 || cp == 0x232A ||
                 cp in 0x2E80..0xA4CF && cp != 0x303F ||
-                cp in 0xAC00..0xD7A3 ||
-                cp in 0xF900..0xFAFF ||
-                cp in 0xFE10..0xFE19 ||
-                cp in 0xFE30..0xFE6F ||
-                cp in 0xFF00..0xFF60 ||
-                cp in 0xFFE0..0xFFE6 ||
-                cp in 0x1F300..0x1FAFF ||
-                cp in 0x20000..0x3FFFD
+                cp in 0xAC00..0xD7A3 || cp in 0xF900..0xFAFF ||
+                cp in 0xFE10..0xFE19 || cp in 0xFE30..0xFE6F ||
+                cp in 0xFF00..0xFF60 || cp in 0xFFE0..0xFFE6 ||
+                cp in 0x1F300..0x1FAFF || cp in 0x20000..0x3FFFD
             )
         return if (wide) 2 else 1
     }
