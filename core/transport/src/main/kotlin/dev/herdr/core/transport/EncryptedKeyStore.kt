@@ -57,7 +57,19 @@ class EncryptedKeyStore(private val context: Context) {
     fun save(state: VaultState) {
         val plain = json.encodeToString(state).toByteArray(Charsets.UTF_8)
         val encrypted = aead.encrypt(plain, ASSOCIATED_DATA)
-        vaultFile.writeBytes(encrypted)
+        plain.fill(0)
+        val tmp = File(context.filesDir, "hc_vault.enc.tmp")
+        tmp.writeBytes(encrypted)
+        runCatching {
+            tmp.setReadable(false, false)
+            tmp.setReadable(true, true)
+            tmp.setWritable(false, false)
+            tmp.setWritable(true, true)
+        }
+        if (!tmp.renameTo(vaultFile)) {
+            vaultFile.writeBytes(encrypted)
+            tmp.delete()
+        }
     }
 
     companion object {

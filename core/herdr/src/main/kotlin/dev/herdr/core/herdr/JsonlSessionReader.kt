@@ -24,9 +24,10 @@ object JsonlSessionReader {
      */
     fun buildLocateLatestJsonlCommand(cwd: String): String {
         val slug = cwd.trim().replace('/', '-').replace('_', '-')
+            .replace(Regex("[^A-Za-z0-9._-]"), "")
         return """
             f=""
-            if [ -d "${'$'}HOME/.claude/projects/$slug" ]; then
+            if [ -n "$slug" ] && [ -d "${'$'}HOME/.claude/projects/$slug" ]; then
               f=$(ls -t "${'$'}HOME/.claude/projects/$slug"/*.jsonl 2>/dev/null | head -n 1)
             fi
             if [ -z "${'$'}f" ] && [ -d "${'$'}HOME/.claude/projects" ]; then

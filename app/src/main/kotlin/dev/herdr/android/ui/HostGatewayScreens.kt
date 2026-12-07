@@ -1,6 +1,7 @@
 package dev.herdr.android.ui
 
 import android.annotation.SuppressLint
+import android.webkit.WebResourceRequest
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.compose.foundation.BorderStroke
@@ -432,19 +433,39 @@ fun WebPreviewScreen(
                 WebView(ctx).apply {
                     settings.javaScriptEnabled = true
                     settings.domStorageEnabled = true
-                    webViewClient = WebViewClient()
-                    loadUrl(gateway.webPreviewUrl)
+                    settings.allowFileAccess = false
+                    settings.allowContentAccess = false
+                    webViewClient = object : WebViewClient() {
+                        override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
+                            val uri = request?.url ?: return true
+                            val scheme = uri.scheme?.lowercase()
+                            val host = uri.host?.lowercase()
+                            val allowed = scheme == "https" ||
+                                (scheme == "http" && (host == "127.0.0.1" || host == "localhost"))
+                            return !allowed
+                        }
+                    }
+                    if (isAllowedPreviewUrl(gateway.webPreviewUrl)) {
+                        loadUrl(gateway.webPreviewUrl)
+                    }
                     webViewRef = this
                 }
             },
             update = { wv ->
-                if (wv.url != gateway.webPreviewUrl && gateway.webPreviewUrl.startsWith("http")) {
+                if (wv.url != gateway.webPreviewUrl && isAllowedPreviewUrl(gateway.webPreviewUrl)) {
                     wv.loadUrl(gateway.webPreviewUrl)
                 }
             },
             modifier = Modifier.weight(1f).fillMaxWidth(),
         )
     }
+}
+
+private fun isAllowedPreviewUrl(url: String): Boolean {
+    val trimmed = url.trim().lowercase()
+    return trimmed.startsWith("https://") ||
+        trimmed.startsWith("http://127.0.0.1") ||
+        trimmed.startsWith("http://localhost")
 }
 
 private fun formatBytes(bytes: Long): String = when {

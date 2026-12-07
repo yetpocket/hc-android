@@ -44,9 +44,17 @@ object PivSmartCardManager {
 
     fun buildVerifyPinApdu(pin: String): ByteArray {
         val pinBytes = pin.toByteArray(Charsets.UTF_8)
-        require(pinBytes.size in 4..8) { "PIV PIN must be 4-8 characters" }
-        val padded = ByteArray(8) { idx -> if (idx < pinBytes.size) pinBytes[idx] else 0xFF.toByte() }
-        return buildApdu(0x00, 0x20, 0x00, 0x80, padded)
+        try {
+            require(pinBytes.size in 4..8) { "PIV PIN must be 4-8 characters" }
+            val padded = ByteArray(8) { idx -> if (idx < pinBytes.size) pinBytes[idx] else 0xFF.toByte() }
+            return try {
+                buildApdu(0x00, 0x20, 0x00, 0x80, padded)
+            } finally {
+                padded.fill(0)
+            }
+        } finally {
+            pinBytes.fill(0)
+        }
     }
 
     fun buildGetCertificateApdu(slot: PivSlot): ByteArray {

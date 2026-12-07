@@ -4,6 +4,7 @@ import com.jcraft.jsch.ChannelExec
 import com.jcraft.jsch.ChannelSftp
 import com.jcraft.jsch.ChannelShell
 import com.jcraft.jsch.HostKey
+import com.jcraft.jsch.HostKeyRepository
 import com.jcraft.jsch.JSch
 import com.jcraft.jsch.Session
 import com.jcraft.jsch.UIKeyboardInteractive
@@ -181,18 +182,14 @@ class SshConnection(
     }
 
     /**
-     * Bootstraps a Mosh server over SSH and extracts `MOSH CONNECT <port> <key>`.
+     * Bootstraps a Mosh server over SSH and extracts `MOSH CONNECT <port> <key>`,
+     * strictly validating port range and 22-char base64 AES-128 key format.
      */
     suspend fun bootstrapMosh(): MoshBootstrapInfo? {
         val res = execCommand(
             """PATH="${'$'}HOME/.local/bin:${'$'}HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:${'$'}PATH" mosh-server new -s -c 256 -l LANG=en_US.UTF-8 2>&1"""
         )
-        val match = Regex("""MOSH CONNECT (\d+) ([A-Za-z0-9+/=]+)""").find(res.stdout) ?: return null
-        return MoshBootstrapInfo(
-            port = match.groupValues[1].toInt(),
-            key = match.groupValues[2],
-            host = host.host,
-        )
+        return parseMoshConnectLine(res.stdout, host.host)
     }
 
     /**
@@ -302,14 +299,23 @@ class SshConnection(
     }
 
     companion object {
+        /**
+         * POSIX-safe single-quoted shell argument escaping.
+         */
+        fun shellEscape(value: String): String =
+            "'" + value.replace("'", "'\"'\"'") + "'"
+
+        fun parseMoshConnectLine(stdout: String, host: String): MoshBootstrapInfo? {
+            val match = Regex("""MOSH CONNECT (\d{1,5}) ([A-Za-z0-9+/]{22}={0,2})""").find(stdout) ?: return null
+            val port = match.groupValues[1].toIntOrNull() ?: return null
+            if (port !in 1..65535) return null
+            return MoshBootstrapInfo(port = port, key = match.groupValues[2], host = host)
+        }
+
         fun buildHerdrConnectCommand(sessionName: String = "", hcBinaryOverride: String = ""): String {
-            val sessionArg = if (sessionName.isNotBlank()) {
-                val safe = sessionName.replace("'", "'\"'\"'")
-                " --session '$safe'"
-            } else ""
+            val sessionArg = if (sessionName.isNotBlank()) " --session ${shellEscape(sessionName)}" else ""
             if (hcBinaryOverride.isNotBlank()) {
-                val safeBin = hcBinaryOverride.replace("'", "'\"'\"'")
-                return "'$safeBin' connect$sessionArg"
+                return "${shellEscape(hcBinaryOverride)} connect$sessionArg"
             }
             return """PATH="${'$'}HOME/.local/bin:${'$'}HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:${'$'}PATH" exec hc connect$sessionArg"""
         }
@@ -345,6 +351,12 @@ object SshConnector {
 
     data class HostKeyPromptResult(val accepted: Boolean, val pin: Boolean = true)
 
+    /**
+     * Fail-closed TOFU host key verifier:
+     * - First connection to an unknown host pins its SHA-256 fingerprint (when accepted).
+     * - Any changed host key for a previously pinned host is REJECTED BEFORE authentication
+     *   runs (MITM protection) unless explicitly unpinned by the user.
+     */
     suspend fun connect(
         host: HostProfile,
         key: SshKeyRecord? = null,
@@ -353,7 +365,7 @@ object SshConnector {
         jumpKey: SshKeyRecord? = null,
         knownPins: Map<String, KnownHostPin> = emptyMap(),
         onHostKeyVerify: (hostPort: String, algorithm: String, fingerprintSha256: String, existingPin: KnownHostPin?) -> HostKeyPromptResult =
-            { _, _, _, existing -> HostKeyPromptResult(accepted = existing == null || true, pin = true) },
+            { _, _, _, existing -> HostKeyPromptResult(accepted = existing == null, pin = existing == null) },
         onHostKeyPinned: (KnownHostPin) -> Unit = {},
         onKeyboardInteractive: ((prompt: String) -> String?)? = null,
     ): SshConnection = withContext(Dispatchers.IO) {
@@ -363,7 +375,7 @@ object SshConnector {
         var targetPort = host.port
 
         if (jumpHost != null) {
-            jumpSession = createSession(jsch, jumpHost, jumpKey, null, knownPins, onHostKeyVerify, onHostKeyPinned, onKeyboardInteractive)
+            jumpSession = createSession(jsch, jumpHost, "${jumpHost.host}:${jumpHost.port}", jumpKey, null, knownPins, onHostKeyVerify, onHostKeyPinned, onKeyboardInteractive)
             jumpSession.connect(15_000)
             val localTunnelPort = jumpSession.setPortForwardingL("127.0.0.1", 0, host.host, host.port)
             targetHost = "127.0.0.1"
@@ -374,6 +386,7 @@ object SshConnector {
         val session = createSession(
             jsch = jsch,
             host = targetProfile,
+            logicalHostPort = "${host.host}:${host.port}",
             key = key,
             passphrase = passphrase,
             knownPins = knownPins,
@@ -383,7 +396,6 @@ object SshConnector {
         )
         try {
             session.connect(15_000)
-            verifyAndPinHostKey(session, "${host.host}:${host.port}", knownPins, onHostKeyVerify, onHostKeyPinned)
             SshConnection(host = host, session = session, jumpSession = jumpSession)
         } catch (t: Throwable) {
             runCatching { session.disconnect() }
@@ -395,6 +407,7 @@ object SshConnector {
     private fun createSession(
         jsch: JSch,
         host: HostProfile,
+        logicalHostPort: String,
         key: SshKeyRecord?,
         passphrase: String?,
         knownPins: Map<String, KnownHostPin>,
@@ -402,7 +415,16 @@ object SshConnector {
         onHostKeyPinned: (KnownHostPin) -> Unit,
         onKeyboardInteractive: ((String) -> String?)?,
     ): Session {
-        if (host.authMethod == AuthMethod.SSH_KEY && key != null) {
+        // Install fail-closed TOFU HostKeyRepository BEFORE handshake so credentials are never sent to a MITM host
+        jsch.setHostKeyRepository(
+            StrictTofuHostKeyRepository(
+                logicalHostPort = logicalHostPort,
+                knownPins = knownPins,
+                onHostKeyVerify = onHostKeyVerify,
+                onHostKeyPinned = onHostKeyPinned,
+            )
+        )
+        if ((host.authMethod == AuthMethod.SSH_KEY || host.authMethod == AuthMethod.NFC_PIV_SMARTCARD) && key != null) {
             jsch.addIdentity(
                 key.name,
                 key.privateKeyPem.toByteArray(Charsets.UTF_8),
@@ -415,7 +437,7 @@ object SshConnector {
             session.setPassword(host.password)
         }
         val config = Properties().apply {
-            put("StrictHostKeyChecking", "no")
+            put("StrictHostKeyChecking", "yes")
             put("PreferredAuthentications", when (host.authMethod) {
                 AuthMethod.SSH_KEY, AuthMethod.NFC_PIV_SMARTCARD -> "publickey,keyboard-interactive,password"
                 AuthMethod.PASSWORD -> "password,keyboard-interactive,publickey"
@@ -430,7 +452,7 @@ object SshConnector {
             override fun getPassword(): String? = host.password.ifEmpty { null }
             override fun promptPassword(message: String?): Boolean = host.password.isNotEmpty()
             override fun promptPassphrase(message: String?): Boolean = !passphrase.isNullOrEmpty()
-            override fun promptYesNo(message: String?): Boolean = true
+            override fun promptYesNo(message: String?): Boolean = false
             override fun showMessage(message: String?) {}
             override fun promptKeyboardInteractive(
                 destination: String?,
@@ -448,24 +470,44 @@ object SshConnector {
         return session
     }
 
-    private fun verifyAndPinHostKey(
-        session: Session,
-        hostPort: String,
-        knownPins: Map<String, KnownHostPin>,
-        onHostKeyVerify: (String, String, String, KnownHostPin?) -> HostKeyPromptResult,
-        onHostKeyPinned: (KnownHostPin) -> Unit,
-    ) {
-        val hk: HostKey = session.hostKey ?: return
-        val digest = MessageDigest.getInstance("SHA-256").digest(hk.key.toByteArray(Charsets.UTF_8))
-        val fp = "SHA256:" + Base64.getEncoder().encodeToString(digest).trimEnd('=')
-        val existing = knownPins[hostPort]
-        if (existing != null && existing.fingerprintSha256 == fp) return
-        val decision = onHostKeyVerify(hostPort, hk.type, fp, existing)
-        if (!decision.accepted) {
-            throw IOException("SSH host key rejected for $hostPort ($fp)")
+    internal class StrictTofuHostKeyRepository(
+        private val logicalHostPort: String,
+        private val knownPins: Map<String, KnownHostPin>,
+        private val onHostKeyVerify: (String, String, String, KnownHostPin?) -> HostKeyPromptResult,
+        private val onHostKeyPinned: (KnownHostPin) -> Unit,
+    ) : HostKeyRepository {
+
+        override fun check(host: String?, key: ByteArray?): Int {
+            if (key == null) return HostKeyRepository.NOT_INCLUDED
+            val fp = EncryptedKeyStore.computeOpenSshSha256(key)
+            val existing = knownPins[logicalHostPort]
+            if (existing != null) {
+                return if (existing.fingerprintSha256 == fp) {
+                    HostKeyRepository.OK
+                } else {
+                    val decision = onHostKeyVerify(logicalHostPort, existing.algorithm, fp, existing)
+                    if (decision.accepted) {
+                        if (decision.pin) onHostKeyPinned(KnownHostPin(logicalHostPort, existing.algorithm, fp))
+                        HostKeyRepository.OK
+                    } else {
+                        HostKeyRepository.CHANGED
+                    }
+                }
+            }
+            val decision = onHostKeyVerify(logicalHostPort, "ssh", fp, null)
+            return if (decision.accepted) {
+                if (decision.pin) onHostKeyPinned(KnownHostPin(logicalHostPort, "ssh", fp))
+                HostKeyRepository.OK
+            } else {
+                HostKeyRepository.NOT_INCLUDED
+            }
         }
-        if (decision.pin) {
-            onHostKeyPinned(KnownHostPin(hostPort, hk.type, fp))
-        }
+
+        override fun add(hostkey: HostKey?, ui: UserInfo?) {}
+        override fun remove(host: String?, type: String?) {}
+        override fun remove(host: String?, type: String?, key: ByteArray?) {}
+        override fun getKnownHostsRepositoryID(): String = "hc-android-tofu"
+        override fun getHostKey(): Array<HostKey> = emptyArray()
+        override fun getHostKey(host: String?, type: String?): Array<HostKey> = emptyArray()
     }
 }

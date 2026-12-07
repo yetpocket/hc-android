@@ -73,7 +73,7 @@ import dev.herdr.core.herdr.HerdrDocument
 import dev.herdr.core.terminal.KeyEncoder
 import dev.herdr.core.terminal.TerminalTheme
 import dev.herdr.core.terminal.TerminalThemes
-import dev.herdr.core.transport.MoshUdpClient
+import dev.herdr.core.transport.MoshNativeClient
 import kotlinx.coroutines.launch
 
 @Composable
@@ -452,17 +452,17 @@ private fun HerdrTopBar(
             }
 
             Row(horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically) {
-                // Live Mosh SSP Roaming Telemetry badge
+                // Live Official Mosh SSP Roaming Telemetry badge
                 ui.moshTelemetry?.let { t ->
                     val badgeColor = when (t.state) {
-                        MoshUdpClient.LinkState.CONNECTED -> StatusColors.Done
-                        MoshUdpClient.LinkState.ROAMING -> StatusColors.Working
-                        MoshUdpClient.LinkState.OFFLINE -> StatusColors.Blocked
-                        MoshUdpClient.LinkState.CONNECTING -> MaterialTheme.colorScheme.primary
+                        MoshNativeClient.LinkState.CONNECTED -> StatusColors.Done
+                        MoshNativeClient.LinkState.ROAMING -> StatusColors.Working
+                        MoshNativeClient.LinkState.OFFLINE -> StatusColors.Blocked
+                        MoshNativeClient.LinkState.CONNECTING -> MaterialTheme.colorScheme.primary
                     }
                     val label = when (t.state) {
-                        MoshUdpClient.LinkState.ROAMING -> "ROAM#${t.roamCount}"
-                        MoshUdpClient.LinkState.OFFLINE -> "OFFLINE"
+                        MoshNativeClient.LinkState.ROAMING -> "ROAM#${t.roamCount}"
+                        MoshNativeClient.LinkState.OFFLINE -> "OFFLINE"
                         else -> "${t.srttMs}ms"
                     }
                     TopPill(label = label, badgeColor = badgeColor, onClick = {})

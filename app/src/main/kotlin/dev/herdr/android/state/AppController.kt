@@ -38,7 +38,7 @@ import dev.herdr.core.transport.EncryptedKeyStore
 import dev.herdr.core.transport.HostProfile
 import dev.herdr.core.transport.HostUriParser
 import dev.herdr.core.transport.KnownHostPin
-import dev.herdr.core.transport.MoshUdpClient
+import dev.herdr.core.transport.MoshNativeClient
 import dev.herdr.core.transport.NetworkRoamingMonitor
 import dev.herdr.core.transport.PivSmartCardManager
 import dev.herdr.core.transport.RemoteFileEntry
@@ -117,7 +117,7 @@ data class HcUiState(
     val destination: AppDestination = AppDestination.WORKSPACE,
     val viewportMode: ViewportMode = ViewportMode.TERMINAL,
     val connectionStatus: ConnectionStatus = ConnectionStatus.Demo,
-    val moshTelemetry: MoshUdpClient.Telemetry? = null,
+    val moshTelemetry: MoshNativeClient.Telemetry? = null,
     val workspace: HerdrWorkspace = HerdrWorkspace(),
     val chatSessions: Map<String, AgentChatSession> = emptyMap(),
     val terminalRevision: Long = 0L,
@@ -168,7 +168,7 @@ class AppController(application: Application) : AndroidViewModel(application) {
     private var herdrClient: HerdrClient? = null
     private var herdrStreamHandle: SshConnection.StreamHandle? = null
     private var directShellHandle: SshConnection.StreamHandle? = null
-    private var moshClient: MoshUdpClient? = null
+    private var moshClient: MoshNativeClient? = null
     private var moshTelemetryJob: Job? = null
     private var activeHostProfile: HostProfile? = null
     private var eventsJob: Job? = null
@@ -366,11 +366,8 @@ class AppController(application: Application) : AndroidViewModel(application) {
                 when (host.transport) {
                     TransportMode.HERDR_CORE -> attachHerdrCore(conn, host)
                     TransportMode.TMUX -> {
-                        val tmuxCmd = if (host.tmuxSession.isNotBlank()) {
-                            "tmux new-session -A -s '${host.tmuxSession}'"
-                        } else {
-                            "tmux new-session -A -s main"
-                        }
+                        val safeSession = SshConnection.shellEscape(host.tmuxSession.ifBlank { "main" })
+                        val tmuxCmd = "tmux new-session -A -s $safeSession"
                         attachDirectShell(conn, host, tmuxCmd, "SSH + tmux")
                     }
                     TransportMode.MOSH -> attachMoshSsp(conn, host)
@@ -399,10 +396,11 @@ class AppController(application: Application) : AndroidViewModel(application) {
     }
 
     /**
-     * Real Mosh SSP connection:
-     * 1. Bootstraps `mosh-server` over SSH to get UDP port & 22-char AES-128-OCB3 key.
-     * 2. Starts native UDP [MoshUdpClient] with AES-128-OCB3 + Protocol v2 Protobuf + zlib + roaming.
-     * 3. Streams terminal bytes directly into `libghostty.so` (`VtEmulator`) and surfaces live SRTT/roam telemetry.
+     * Official `mobile-shell/mosh` + OpenSSL (`EVP_aes_128_ocb`) SSP connection:
+     * 1. Bootstraps `mosh-server` over SSH to get UDP port & 22-char AES-128 key.
+     * 2. Starts native `libhc_mosh.so` (`MoshNativeClient`) with official anti-replay,
+     *    port-hopping, MTU 1280 fragmentation, and local echo prediction.
+     * 3. Streams terminal ANSI frames straight into `libghostty.so` (`VtEmulator`).
      */
     private suspend fun attachMoshSsp(conn: SshConnection, host: HostProfile) {
         val bootstrap = conn.bootstrapMosh()
@@ -416,27 +414,28 @@ class AppController(application: Application) : AndroidViewModel(application) {
         emulators.clear()
         val emu = emulatorFor(addr)
 
-        val client = MoshUdpClient(
+        val client = MoshNativeClient(
             host = bootstrap.host,
             port = bootstrap.port,
-            base64Key22 = bootstrap.key,
+            key22 = bootstrap.key,
+            initialCols = emu.cols,
+            initialRows = emu.rows,
             onHostBytes = { bytes ->
                 emu.feed(bytes)
                 bumpTerminalRevision()
             },
-            onHostResize = { w, h ->
-                emu.resize(w, h)
-                bumpTerminalRevision()
-            },
         )
+        if (!client.start()) {
+            toast("Native libhc_mosh.so unavailable on this ABI; falling back to SSH shell")
+            attachDirectShell(conn, host, null, "SSH fallback (native mosh unavailable)")
+            return
+        }
         moshClient = client
-        client.start()
-        client.sendResize(emu.cols, emu.rows)
 
         val term = TerminalRecord(
             address = addr,
             state = "live",
-            title = "${host.name} · Mosh SSP",
+            title = "${host.name} · Mosh (OpenSSL)",
             command = "mosh-server :${bootstrap.port}",
         )
         val space = SpaceState(
@@ -455,7 +454,7 @@ class AppController(application: Application) : AndroidViewModel(application) {
         )
         _ui.update {
             it.copy(
-                connectionStatus = ConnectionStatus.Connected(host, "Mosh SSP UDP :${bootstrap.port} (OCB3 roaming)"),
+                connectionStatus = ConnectionStatus.Connected(host, "Official Mosh + OpenSSL UDP :${bootstrap.port}"),
                 workspace = HerdrWorkspace(spaces = listOf(space), activeSpaceId = space.id, terminals = mapOf(addr to term)),
                 terminalRevision = it.terminalRevision + 1,
             )
@@ -1204,7 +1203,7 @@ class AppController(application: Application) : AndroidViewModel(application) {
             _ui.update { it.copy(gateway = it.gateway.copy(diffLoading = true, diffError = null)) }
             val result = runCatching {
                 val raw = herdrClient?.machineExec("git diff", cwd = cwd, onMachine = machine)?.stdout
-                    ?: sshConnection?.execCommand("cd '$cwd' 2>/dev/null && git diff")?.stdout
+                    ?: sshConnection?.execCommand("cd ${SshConnection.shellEscape(cwd)} 2>/dev/null && git diff")?.stdout
                     ?: ""
                 DiffParser.parseUnifiedDiff(raw)
             }

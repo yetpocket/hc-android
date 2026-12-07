@@ -40,6 +40,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -341,7 +342,13 @@ private fun HostEditorDialog(
                 }
 
                 if (auth == AuthMethod.PASSWORD) {
-                    OutlinedTextField(value = password, onValueChange = { password = it }, label = { Text("Password (encrypted in vault)") }, singleLine = true)
+                    OutlinedTextField(
+                        value = password,
+                        onValueChange = { password = it },
+                        label = { Text("Password (encrypted in vault)") },
+                        visualTransformation = PasswordVisualTransformation(),
+                        singleLine = true,
+                    )
                 } else if (auth == AuthMethod.SSH_KEY && sshKeys.isNotEmpty()) {
                     Text("SSH Key", fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
                     Row(

@@ -112,26 +112,30 @@ object HostUriParser {
 
     fun parse(raw: String): HostProfile? {
         val text = raw.trim()
-        if (text.isEmpty()) return null
-        if (text.startsWith("{")) {
-            return parseJson(text)
-        }
-        if (text.startsWith("ssh://", ignoreCase = true) ||
-            text.startsWith("hc://", ignoreCase = true) ||
-            text.startsWith("herdr://", ignoreCase = true)
-        ) {
-            return parseUri(text)
-        }
-        // Plain `user@host:port` shorthand
-        val atIdx = text.indexOf('@')
-        val user = if (atIdx > 0) text.substring(0, atIdx) else "root"
-        val hostPort = if (atIdx > 0) text.substring(atIdx + 1) else text
-        val colonIdx = hostPort.lastIndexOf(':')
-        val host = if (colonIdx > 0) hostPort.substring(0, colonIdx) else hostPort
-        val port = if (colonIdx > 0) hostPort.substring(colonIdx + 1).toIntOrNull() ?: 22 else 22
-        if (host.isBlank() || host.contains(' ')) return null
-        return HostProfile(name = host, host = host, port = port, username = user)
+        if (text.isEmpty() || text.any { it == '\r' || it == '\n' || it == '\u0000' }) return null
+        val parsed = when {
+            text.startsWith("{") -> parseJson(text)
+            text.startsWith("ssh://", ignoreCase = true) ||
+                text.startsWith("hc://", ignoreCase = true) ||
+                text.startsWith("herdr://", ignoreCase = true) -> parseUri(text)
+            else -> {
+                val atIdx = text.indexOf('@')
+                val user = if (atIdx > 0) text.substring(0, atIdx) else "root"
+                val hostPort = if (atIdx > 0) text.substring(atIdx + 1) else text
+                val colonIdx = hostPort.lastIndexOf(':')
+                val host = if (colonIdx > 0) hostPort.substring(0, colonIdx) else hostPort
+                val port = if (colonIdx > 0) hostPort.substring(colonIdx + 1).toIntOrNull() ?: 22 else 22
+                HostProfile(name = host, host = host, port = port, username = user)
+            }
+        } ?: return null
+        return parsed.takeIf { isSafeHost(it.host) && isSafeUser(it.username) && it.port in 1..65535 }
     }
+
+    private fun isSafeHost(h: String): Boolean =
+        h.isNotBlank() && h.length <= 253 && h.all { it.isLetterOrDigit() || it in ".-_:" }
+
+    private fun isSafeUser(u: String): Boolean =
+        u.isNotBlank() && u.length <= 64 && u.all { it.isLetterOrDigit() || it in "._-@" }
 
     private fun parseJson(text: String): HostProfile? = runCatching {
         val obj = json.parseToJsonElement(text).jsonObject

@@ -51,6 +51,7 @@ import dev.herdr.android.state.CursorStyle
 import dev.herdr.android.state.WhisperUiState
 import dev.herdr.core.terminal.GhosttyNativeBridge
 import dev.herdr.core.terminal.TerminalThemes
+import dev.herdr.core.transport.MoshNativeClient
 
 /**
  * Full Settings Hub for Herdr Android:
@@ -107,7 +108,7 @@ fun SettingsScreen(
                     fontFamily = JetBrainsMonoFamily,
                 )
                 Text(
-                    text = "• Roaming Transport: Mosh SSP (RFC 7253 AES-128-OCB3 + UDP rebind)",
+                    text = "• Roaming Transport: ${if (MoshNativeClient.isAvailable) "libhc_mosh.so (official mosh + OpenSSL EVP_aes_128_ocb)" else "SSH fallback"}",
                     fontSize = 11.sp,
                     fontFamily = JetBrainsMonoFamily,
                 )
