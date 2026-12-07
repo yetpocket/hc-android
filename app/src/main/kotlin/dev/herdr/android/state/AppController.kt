@@ -50,6 +50,7 @@ import dev.herdr.core.transport.RemoteSessionCandidate
 import dev.herdr.core.transport.SshConnection
 import dev.herdr.core.transport.SshConnector
 import dev.herdr.core.transport.SshKeyRecord
+import dev.herdr.core.transport.TailscaleSsh
 import dev.herdr.core.transport.TransportMode
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
@@ -134,7 +135,7 @@ data class WhisperUiState(
 
 data class HcUiState(
     val destination: AppDestination = AppDestination.HOME,
-    val backStackDestination: AppDestination = AppDestination.HOME,
+    val navigationBackStack: List<AppDestination> = emptyList(),
     val homePageIndex: Int = 0, // HomeV1: 0=Home, 1=Inbox/Usages; HomeV2: 0=Inbox, 1=Spaces
     val inboxTabIndex: Int = 0, // 0=Inbox, 1=Usages
     val selectedInboxEntryId: String? = null,
@@ -166,6 +167,9 @@ data class HcUiState(
     val knownHosts: List<KnownHostPin> = emptyList(),
     val bonjourServers: List<DiscoveredSshServer> = emptyList(),
     val isScanningLan: Boolean = false,
+    val tailscaleLocalStatus: TailscaleSsh.LocalStatus = TailscaleSsh.LocalStatus(),
+    val tailnetPeers: List<TailscaleSsh.TailscalePeer> = emptyList(),
+    val tailnetPeersLoading: Boolean = false,
     val pivAwaitingTap: Boolean = false,
     val lastPivCard: PivSmartCardManager.PivCardInfo? = null,
     val pendingAuthPrompt: AuthPromptRequest? = null,
@@ -179,6 +183,7 @@ data class HcUiState(
     val showHomeStyleSheet: Boolean = false,
     val showHomeServersSheet: Boolean = false,
     val showLocalSshSheet: Boolean = false,
+    val showTailnetPeersSheet: Boolean = false,
     val showSessionDetailsSheet: Boolean = false,
     val showHostMetricsSheet: Boolean = false,
     val showCommandPalette: Boolean = false,
@@ -191,6 +196,9 @@ data class HcUiState(
     val showHistorySheet: Boolean = false,
     val showJumpToSheet: Boolean = false,
 ) {
+    val backStackDestination: AppDestination
+        get() = navigationBackStack.lastOrNull() ?: AppDestination.HOME
+
     val activeHost: HostProfile?
         get() {
             val activeKey = activeSessionKey ?: return null
@@ -279,6 +287,7 @@ class AppController(application: Application) : AndroidViewModel(application) {
     init {
         val vault = loadVaultClean()
         refreshWhisperState()
+        refreshTailscaleLocalStatus()
         roamingMonitor.start()
 
         AgentNotificationReceiver.onQuickAction = { address, approve ->
@@ -339,6 +348,7 @@ class AppController(application: Application) : AndroidViewModel(application) {
         _ui.value.activeSessionKey?.let { sessions[it] }
 
     private fun handleNetworkTransition(summary: String) {
+        refreshTailscaleLocalStatus()
         if (summary == "network-lost") return
         var moshRoamed = 0
         sessions.values.forEach { rt ->
@@ -363,14 +373,20 @@ class AppController(application: Application) : AndroidViewModel(application) {
     fun completeOnboarding(connectImmediatelyHost: HostProfile? = null) {
         updateSettings { it.copy(hasCompletedOnboarding = true) }
         if (connectImmediatelyHost != null) {
+            _ui.update { it.copy(navigationBackStack = emptyList()) }
             connectHost(connectImmediatelyHost)
         } else {
-            _ui.update { it.copy(destination = AppDestination.HOME) }
+            _ui.update { it.copy(destination = AppDestination.HOME, navigationBackStack = emptyList()) }
         }
     }
 
     fun openOnboardingGuide() {
-        _ui.update { it.copy(destination = AppDestination.ONBOARDING) }
+        _ui.update { cur ->
+            cur.copy(
+                navigationBackStack = pushDestination(cur, AppDestination.ONBOARDING),
+                destination = AppDestination.ONBOARDING,
+            )
+        }
     }
 
     // ---- Multi-Session Management ------------------------------------------
@@ -411,9 +427,10 @@ class AppController(application: Application) : AndroidViewModel(application) {
 
     fun resumeSession(sessionKey: String) {
         val rt = sessions[sessionKey] ?: return
-        _ui.update {
-            it.copy(
+        _ui.update { cur ->
+            cur.copy(
                 activeSessionKey = sessionKey,
+                navigationBackStack = pushDestination(cur, AppDestination.WORKSPACE),
                 destination = AppDestination.WORKSPACE,
                 showSessionDetailsSheet = false,
             )
@@ -511,13 +528,15 @@ class AppController(application: Application) : AndroidViewModel(application) {
         sessions[sessionKey] = rt
         sessionOrder.add(0, sessionKey)
 
-        _ui.update {
-            it.copy(
+        _ui.update { cur ->
+            cur.copy(
                 activeSessionKey = sessionKey,
+                navigationBackStack = pushDestination(cur, AppDestination.WORKSPACE),
                 destination = AppDestination.WORKSPACE,
                 viewportMode = ViewportMode.TERMINAL,
                 showConnectChooserSheet = false,
                 showSessionDetailsSheet = false,
+                showTailnetPeersSheet = false,
             )
         }
         syncUiFromSessions()
@@ -534,12 +553,14 @@ class AppController(application: Application) : AndroidViewModel(application) {
             rt.disconnectTransportOnly()
             rt.userDisconnected = false
             val host = rt.host
+            val isExplicitTailscaleSsh = host.transport == TransportMode.TAILSCALE_SSH
             rt.connectionState = SessionConnectionState.Connecting("Connecting via ${host.transport.displayName}…")
             syncUiFromSessions()
 
-            // If Password auth has no stored password, prompt inline before attempting SSH
+            // Tailscale SSH authenticates via WireGuard tailnet identity ("none" auth / Check Mode)
+            // first, so skip pre-connect password/passphrase prompts for explicit Tailscale SSH hosts.
             var effectivePassword = passwordOverride ?: host.password.ifEmpty { null }
-            if (host.authMethod == AuthMethod.PASSWORD && effectivePassword == null) {
+            if (!isExplicitTailscaleSsh && host.authMethod == AuthMethod.PASSWORD && effectivePassword == null) {
                 rt.connectionState = SessionConnectionState.Authenticating("Password required for ${host.username}@${host.host}")
                 syncUiFromSessions()
                 val deferred = CompletableDeferred<Pair<String?, Boolean>>()
@@ -571,7 +592,7 @@ class AppController(application: Application) : AndroidViewModel(application) {
             // If SSH key has passphrase, prompt inline
             val key = host.keyId?.let { id -> _ui.value.sshKeys.firstOrNull { it.id == id } }
             var effectivePassphrase = passphraseOverride
-            if (host.authMethod == AuthMethod.SSH_KEY && key?.hasPassphrase == true && effectivePassphrase == null) {
+            if (!isExplicitTailscaleSsh && host.authMethod == AuthMethod.SSH_KEY && key?.hasPassphrase == true && effectivePassphrase == null) {
                 rt.connectionState = SessionConnectionState.Authenticating("Passphrase required for ${key.name}")
                 syncUiFromSessions()
                 val deferred = CompletableDeferred<String?>()
@@ -594,9 +615,15 @@ class AppController(application: Application) : AndroidViewModel(application) {
                 }
             }
 
-            rt.connectionState = SessionConnectionState.Connecting("Handshaking SSH (${host.host}:${host.port})…")
+            val handshakeLabel = if (isExplicitTailscaleSsh) {
+                "Handshaking Tailscale SSH (${host.host}:${host.port})…"
+            } else {
+                "Handshaking SSH (${host.host}:${host.port})…"
+            }
+            rt.connectionState = SessionConnectionState.Connecting(handshakeLabel)
             syncUiFromSessions()
 
+            var cancelInFlightHandshake: (() -> Unit)? = null
             try {
                 val startMs = System.currentTimeMillis()
                 val jumpHost = host.jumpHostId?.let { id -> _ui.value.hosts.firstOrNull { it.id == id } }
@@ -661,18 +688,48 @@ class AppController(application: Application) : AndroidViewModel(application) {
                         _ui.update { it.copy(pendingAuthPrompt = null) }
                         entered
                     },
+                    onAuthBanner = { message, checkUrl ->
+                        if (checkUrl != null || TailscaleSsh.isTailscaleCheckBanner(message)) {
+                            rt.connectionState = SessionConnectionState.Authenticating("Tailscale SSH check required")
+                            syncUiFromSessions()
+                            _ui.update {
+                                it.copy(
+                                    pendingAuthPrompt = AuthPromptRequest.TailscaleCheck(
+                                        sessionKey = rt.sessionKey,
+                                        hostName = host.displayName,
+                                        message = message,
+                                        checkUrl = checkUrl,
+                                        onCancel = {
+                                            _ui.update { cur ->
+                                                if (cur.pendingAuthPrompt?.sessionKey == rt.sessionKey) cur.copy(pendingAuthPrompt = null) else cur
+                                            }
+                                            cancelInFlightHandshake?.invoke()
+                                        },
+                                    )
+                                )
+                            }
+                        }
+                    },
+                    onCancelHandle = { cancel ->
+                        cancelInFlightHandshake = cancel
+                    },
                 )
+                // Clear any Tailscale Check Mode prompt once SSH handshake succeeds
+                _ui.update { cur ->
+                    if (cur.pendingAuthPrompt?.sessionKey == rt.sessionKey) cur.copy(pendingAuthPrompt = null) else cur
+                }
                 rt.sshConnection = conn
                 rt.rttMs = (System.currentTimeMillis() - startMs).toInt().coerceAtLeast(1)
 
                 val chosenTransport = if (host.transport == TransportMode.AUTO) {
-                    rt.connectionState = SessionConnectionState.Connecting("Detecting Herdr / Mosh / tmux…")
+                    rt.connectionState = SessionConnectionState.Connecting("Detecting Herdr / Mosh / tmux / Tailscale…")
                     syncUiFromSessions()
                     val caps = runCatching { conn.probeCapabilities() }.getOrDefault(dev.herdr.core.transport.HostCapabilities())
                     when {
                         caps.hasHerdr -> TransportMode.HERDR_CORE
                         caps.hasMosh -> TransportMode.MOSH
                         caps.hasTmux && host.tmuxSession.isNotBlank() -> TransportMode.TMUX
+                        caps.hasTailscaleSsh || TailscaleSsh.isTailscaleAddressOrHost(host.host) -> TransportMode.TAILSCALE_SSH
                         else -> TransportMode.SSH_SHELL
                     }
                 } else {
@@ -695,6 +752,13 @@ class AppController(application: Application) : AndroidViewModel(application) {
                         val detail = if (hasEt) "Eternal Terminal · auto-reconnect" else "SSH PTY (etterminal not found)"
                         attachDirectShell(rt, conn, host, null, detail)
                     }
+                    TransportMode.TAILSCALE_SSH -> {
+                        if (host.herdrSession.isNotBlank()) {
+                            attachHerdrCore(rt, conn, host)
+                        } else {
+                            attachDirectShell(rt, conn, host, null, "Tailscale SSH")
+                        }
+                    }
                     TransportMode.SSH_SHELL, TransportMode.AUTO -> {
                         attachDirectShell(rt, conn, host, null, "SSH PTY")
                     }
@@ -706,6 +770,9 @@ class AppController(application: Application) : AndroidViewModel(application) {
                 refreshServersFor(rt)
                 pushHomeWidgetUpdate()
             } catch (t: Throwable) {
+                _ui.update { cur ->
+                    if (cur.pendingAuthPrompt?.sessionKey == rt.sessionKey) cur.copy(pendingAuthPrompt = null) else cur
+                }
                 rt.disconnectTransportOnly()
                 val msg = t.message ?: t.javaClass.simpleName
                 rt.connectionState = SessionConnectionState.Disconnected(msg)
@@ -1155,8 +1222,26 @@ class AppController(application: Application) : AndroidViewModel(application) {
 
     // ---- Navigation & Workspace Controls -----------------------------------
 
+    private fun pushDestination(cur: HcUiState, target: AppDestination): List<AppDestination> {
+        if (target == cur.destination) return cur.navigationBackStack
+        if (target == AppDestination.HOME) return emptyList()
+        val stack = if (cur.navigationBackStack.lastOrNull() == cur.destination) {
+            cur.navigationBackStack
+        } else {
+            cur.navigationBackStack + cur.destination
+        }
+        return if (stack.size > 24) stack.takeLast(24) else stack
+    }
+
     fun minimizeToHome() {
-        _ui.update { it.copy(destination = AppDestination.HOME, showZenRing = false, showSessionDetailsSheet = false) }
+        _ui.update {
+            it.copy(
+                destination = AppDestination.HOME,
+                navigationBackStack = emptyList(),
+                showZenRing = false,
+                showSessionDetailsSheet = false,
+            )
+        }
         syncUiFromSessions()
     }
 
@@ -1164,20 +1249,32 @@ class AppController(application: Application) : AndroidViewModel(application) {
     fun setInboxTab(index: Int) = _ui.update { it.copy(inboxTabIndex = index.coerceIn(0, 1)) }
 
     fun openConnectForm(editingHost: HostProfile? = null, returnTo: AppDestination = _ui.value.destination) {
-        _ui.update {
-            it.copy(
+        refreshTailscaleLocalStatus()
+        _ui.update { cur ->
+            val nextStack = if (returnTo == AppDestination.CONNECT) {
+                cur.navigationBackStack
+            } else {
+                pushDestination(cur.copy(destination = returnTo), AppDestination.CONNECT)
+            }
+            cur.copy(
                 editingHost = editingHost,
-                backStackDestination = if (returnTo == AppDestination.CONNECT) AppDestination.HOME else returnTo,
+                navigationBackStack = nextStack,
                 destination = AppDestination.CONNECT,
                 showConnectChooserSheet = false,
+                showTailnetPeersSheet = false,
             )
         }
     }
 
     fun openHostPair(returnTo: AppDestination = _ui.value.destination) {
-        _ui.update {
-            it.copy(
-                backStackDestination = if (returnTo == AppDestination.HOST_PAIR) AppDestination.HOME else returnTo,
+        _ui.update { cur ->
+            val nextStack = if (returnTo == AppDestination.HOST_PAIR) {
+                cur.navigationBackStack
+            } else {
+                pushDestination(cur.copy(destination = returnTo), AppDestination.HOST_PAIR)
+            }
+            cur.copy(
+                navigationBackStack = nextStack,
                 destination = AppDestination.HOST_PAIR,
                 showConnectChooserSheet = false,
             )
@@ -1185,10 +1282,10 @@ class AppController(application: Application) : AndroidViewModel(application) {
     }
 
     fun openInboxDetail(entryId: String) {
-        _ui.update {
-            it.copy(
+        _ui.update { cur ->
+            cur.copy(
                 selectedInboxEntryId = entryId,
-                backStackDestination = it.destination,
+                navigationBackStack = pushDestination(cur, AppDestination.INBOX_DETAIL),
                 destination = AppDestination.INBOX_DETAIL,
             )
         }
@@ -1201,6 +1298,7 @@ class AppController(application: Application) : AndroidViewModel(application) {
             val mode = if (chatMode) ViewportMode.CHAT else ViewportMode.TERMINAL
             cur.copy(
                 activeSessionKey = entry.sessionKey,
+                navigationBackStack = pushDestination(cur, AppDestination.WORKSPACE),
                 destination = AppDestination.WORKSPACE,
                 viewportMode = mode,
                 paneViewportModes = cur.paneViewportModes + (entry.address to mode),
@@ -1233,7 +1331,13 @@ class AppController(application: Application) : AndroidViewModel(application) {
         rt.workspace = rt.workspace.selectSpace(spaceId)
         val addr = rt.workspace.focusedTerminalAddress()
         val rememberedMode = addr?.let { _ui.value.paneViewportModes[it] } ?: ViewportMode.TERMINAL
-        _ui.update { it.copy(destination = AppDestination.WORKSPACE, viewportMode = rememberedMode) }
+        _ui.update { cur ->
+            cur.copy(
+                navigationBackStack = pushDestination(cur, AppDestination.WORKSPACE),
+                destination = AppDestination.WORKSPACE,
+                viewportMode = rememberedMode,
+            )
+        }
         syncUiFromSessions()
         addr?.let { ensureAttached(rt, it); markTerminalSeen(it) }
     }
@@ -1243,7 +1347,13 @@ class AppController(application: Application) : AndroidViewModel(application) {
         rt.workspace = rt.workspace.selectTab(tabId)
         val addr = rt.workspace.focusedTerminalAddress()
         val rememberedMode = addr?.let { _ui.value.paneViewportModes[it] } ?: ViewportMode.TERMINAL
-        _ui.update { it.copy(destination = AppDestination.WORKSPACE, viewportMode = rememberedMode) }
+        _ui.update { cur ->
+            cur.copy(
+                navigationBackStack = pushDestination(cur, AppDestination.WORKSPACE),
+                destination = AppDestination.WORKSPACE,
+                viewportMode = rememberedMode,
+            )
+        }
         syncUiFromSessions()
         addr?.let { ensureAttached(rt, it); markTerminalSeen(it) }
     }
@@ -1252,7 +1362,14 @@ class AppController(application: Application) : AndroidViewModel(application) {
         val rt = activeRuntime() ?: sessions.values.firstOrNull { it.workspace.terminals.containsKey(address) } ?: return
         rt.workspace = rt.workspace.focusTerminal(address)
         val rememberedMode = _ui.value.paneViewportModes[address] ?: ViewportMode.TERMINAL
-        _ui.update { it.copy(activeSessionKey = rt.sessionKey, destination = AppDestination.WORKSPACE, viewportMode = rememberedMode) }
+        _ui.update { cur ->
+            cur.copy(
+                activeSessionKey = rt.sessionKey,
+                navigationBackStack = pushDestination(cur, AppDestination.WORKSPACE),
+                destination = AppDestination.WORKSPACE,
+                viewportMode = rememberedMode,
+            )
+        }
         syncUiFromSessions()
         ensureAttached(rt, address)
         markTerminalSeen(address)
@@ -1893,7 +2010,14 @@ class AppController(application: Application) : AndroidViewModel(application) {
 
     fun openDevServerInPreview(server: RemoteDevServer) {
         val rt = sessions.values.firstOrNull { it.host.id == server.hostId } ?: activeRuntime() ?: return
-        _ui.update { it.copy(activeSessionKey = rt.sessionKey, showHomeServersSheet = false, destination = AppDestination.WEB_PREVIEW) }
+        _ui.update { cur ->
+            cur.copy(
+                activeSessionKey = rt.sessionKey,
+                showHomeServersSheet = false,
+                navigationBackStack = pushDestination(cur, AppDestination.WEB_PREVIEW),
+                destination = AppDestination.WEB_PREVIEW,
+            )
+        }
         syncUiFromSessions()
         startPortForward(server.port)
     }
@@ -2125,6 +2249,49 @@ class AppController(application: Application) : AndroidViewModel(application) {
         if (_ui.value.isScanningLan) toggleBonjourLanScan()
     }
 
+    // ---- Tailscale SSH Status & Remote Tailnet Peer Discovery ---------------
+
+    fun refreshTailscaleLocalStatus() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val status = runCatching { TailscaleSsh.detectLocalStatus(getApplication()) }
+                .getOrDefault(TailscaleSsh.LocalStatus())
+            _ui.update { it.copy(tailscaleLocalStatus = status) }
+        }
+    }
+
+    fun openTailnetPeersPicker() {
+        _ui.update { it.copy(showTailnetPeersSheet = true, showConnectChooserSheet = false) }
+        refreshTailscaleLocalStatus()
+        refreshTailnetPeers()
+    }
+
+    fun closeTailnetPeersPicker() {
+        _ui.update { it.copy(showTailnetPeersSheet = false) }
+    }
+
+    fun refreshTailnetPeers() {
+        refreshTailscaleLocalStatus()
+        val liveConnections = sessions.values.mapNotNull { it.sshConnection?.takeIf(SshConnection::isConnected) }
+        if (liveConnections.isEmpty()) {
+            _ui.update { it.copy(tailnetPeersLoading = false) }
+            return
+        }
+        viewModelScope.launch {
+            _ui.update { it.copy(tailnetPeersLoading = true) }
+            val merged = linkedMapOf<String, TailscaleSsh.TailscalePeer>()
+            for (conn in liveConnections) {
+                val found = runCatching { conn.discoverTailnetPeers() }.getOrDefault(emptyList())
+                for (peer in found) {
+                    merged.putIfAbsent(peer.stableNodeId, peer)
+                }
+            }
+            val sorted = merged.values.sortedWith(
+                compareByDescending<TailscaleSsh.TailscalePeer> { it.online }.thenBy { it.displayName.lowercase() }
+            )
+            _ui.update { it.copy(tailnetPeers = sorted, tailnetPeersLoading = false) }
+        }
+    }
+
     private fun updateHostLastConnected(hostId: String, markPaired: Boolean = false) {
         val now = System.currentTimeMillis()
         _ui.update { cur ->
@@ -2185,9 +2352,8 @@ class AppController(application: Application) : AndroidViewModel(application) {
 
     fun navigate(destination: AppDestination) {
         _ui.update { cur ->
-            val back = if (cur.destination != destination) cur.destination else cur.backStackDestination
             cur.copy(
-                backStackDestination = back,
+                navigationBackStack = pushDestination(cur, destination),
                 destination = destination,
                 homePageIndex = when (destination) {
                     AppDestination.INBOX -> 1
@@ -2200,8 +2366,171 @@ class AppController(application: Application) : AndroidViewModel(application) {
             AppDestination.DIFF -> refreshDiff()
             AppDestination.FILES -> refreshFiles()
             AppDestination.WEB_PREVIEW -> refreshAllDiscoveredServers()
+            AppDestination.CONNECT, AppDestination.HOSTS -> refreshTailscaleLocalStatus()
             else -> {}
         }
+    }
+
+    /**
+     * Returns true when an Android back gesture / back button should step back inside the app
+     * instead of exiting the Activity.
+     */
+    fun canNavigateBack(state: HcUiState = _ui.value): Boolean {
+        if (hasActiveOverlay(state)) return true
+        if ((state.destination == AppDestination.DIFF || state.destination == AppDestination.FILES) &&
+            state.gateway.previewFilePath != null
+        ) {
+            return true
+        }
+        if (state.destination == AppDestination.WORKSPACE) {
+            if (state.workspace.peekTerminalAddress != null) return true
+            return true // Workspace always steps back (Chat -> Terminal -> previous screen / Home)
+        }
+        if (state.destination == AppDestination.HOME || state.destination == AppDestination.INBOX) {
+            if (state.homeReorderMode || state.homeSearchQuery.isNotEmpty()) return true
+            if (state.destination == AppDestination.INBOX || state.homePageIndex != 0) return true
+            return state.navigationBackStack.isNotEmpty()
+        }
+        if (state.destination == AppDestination.ONBOARDING) {
+            return state.navigationBackStack.isNotEmpty()
+        }
+        return true
+    }
+
+    private fun hasActiveOverlay(s: HcUiState): Boolean =
+        s.showRuneDrawOverlay ||
+            s.showZenRing ||
+            s.pendingAuthPrompt != null ||
+            s.pendingAgentSign != null ||
+            s.showConnectChooserSheet ||
+            s.showHomeStyleSheet ||
+            s.showHomeServersSheet ||
+            s.showLocalSshSheet ||
+            s.showTailnetPeersSheet ||
+            s.showSessionDetailsSheet ||
+            s.showHostMetricsSheet ||
+            s.showCommandPalette ||
+            s.showJumpToSheet ||
+            s.showHistorySheet ||
+            s.showShortcutsSheet ||
+            s.showDictationSheet ||
+            s.showMultiplexerSheet ||
+            s.showCopyScreenSheet
+
+    private fun cancelPendingAuthPrompt(prompt: AuthPromptRequest) {
+        when (prompt) {
+            is AuthPromptRequest.Password -> prompt.onSubmit(null, false)
+            is AuthPromptRequest.KeyPassphrase -> prompt.onSubmit(null)
+            is AuthPromptRequest.KeyboardInteractive -> prompt.onSubmit(null)
+            is AuthPromptRequest.HostKeyVerification -> prompt.onDecision(false, false)
+            is AuthPromptRequest.TailscaleCheck -> prompt.onCancel()
+        }
+    }
+
+    /**
+     * Handles Android system Back gesture / top-bar Back action by stepping back one level:
+     * overlays/sheets -> file preview / terminal peek / chat->terminal -> Home sub-state ->
+     * navigation back stack -> fallback parent destination.
+     * Returns true if consumed, false if at root Home so the OS can exit/background the app.
+     */
+    fun navigateBack(): Boolean {
+        val cur = _ui.value
+        // 1. Dismiss highest-priority overlay / modal sheet
+        when {
+            cur.showRuneDrawOverlay -> { _ui.update { it.copy(showRuneDrawOverlay = false) }; return true }
+            cur.showZenRing -> { _ui.update { it.copy(showZenRing = false) }; return true }
+            cur.pendingAuthPrompt != null -> { cancelPendingAuthPrompt(cur.pendingAuthPrompt); return true }
+            cur.pendingAgentSign != null -> { resolvePendingAgentSign(false); return true }
+            cur.showCommandPalette -> { _ui.update { it.copy(showCommandPalette = false) }; return true }
+            cur.showJumpToSheet -> { _ui.update { it.copy(showJumpToSheet = false) }; return true }
+            cur.showHistorySheet -> { _ui.update { it.copy(showHistorySheet = false) }; return true }
+            cur.showShortcutsSheet -> { _ui.update { it.copy(showShortcutsSheet = false) }; return true }
+            cur.showDictationSheet -> { _ui.update { it.copy(showDictationSheet = false) }; return true }
+            cur.showCopyScreenSheet -> { _ui.update { it.copy(showCopyScreenSheet = false) }; return true }
+            cur.showMultiplexerSheet -> { _ui.update { it.copy(showMultiplexerSheet = false) }; return true }
+            cur.showHostMetricsSheet -> { _ui.update { it.copy(showHostMetricsSheet = false) }; return true }
+            cur.showSessionDetailsSheet -> { _ui.update { it.copy(showSessionDetailsSheet = false) }; return true }
+            cur.showTailnetPeersSheet -> { closeTailnetPeersPicker(); return true }
+            cur.showLocalSshSheet -> { closeLocalSshScanner(); return true }
+            cur.showHomeServersSheet -> { _ui.update { it.copy(showHomeServersSheet = false) }; return true }
+            cur.showHomeStyleSheet -> { _ui.update { it.copy(showHomeStyleSheet = false) }; return true }
+            cur.showConnectChooserSheet -> { _ui.update { it.copy(showConnectChooserSheet = false) }; return true }
+        }
+
+        // 2. Screen-local sub-state step-back
+        if ((cur.destination == AppDestination.DIFF || cur.destination == AppDestination.FILES) &&
+            cur.gateway.previewFilePath != null
+        ) {
+            closeFilePreview()
+            return true
+        }
+
+        if (cur.destination == AppDestination.WORKSPACE) {
+            if (cur.workspace.peekTerminalAddress != null) {
+                closePeek()
+                return true
+            }
+            if (cur.viewportMode == ViewportMode.CHAT) {
+                setViewportMode(ViewportMode.TERMINAL)
+                return true
+            }
+        }
+
+        if (cur.destination == AppDestination.HOME || cur.destination == AppDestination.INBOX) {
+            if (cur.homeReorderMode) {
+                _ui.update { it.copy(homeReorderMode = false) }
+                return true
+            }
+            if (cur.homeSearchQuery.isNotEmpty()) {
+                _ui.update { it.copy(homeSearchQuery = "") }
+                return true
+            }
+            if (cur.destination == AppDestination.INBOX || cur.homePageIndex != 0) {
+                _ui.update { it.copy(destination = AppDestination.HOME, homePageIndex = 0) }
+                return true
+            }
+        }
+
+        // 3. Pop navigation back stack
+        if (cur.navigationBackStack.isNotEmpty()) {
+            val prev = cur.navigationBackStack.last()
+            val remaining = cur.navigationBackStack.dropLast(1)
+            val resolvedPrev = if (prev == AppDestination.WORKSPACE && cur.activeSessionKey == null) {
+                AppDestination.HOME
+            } else {
+                prev
+            }
+            _ui.update {
+                it.copy(
+                    destination = resolvedPrev,
+                    navigationBackStack = if (resolvedPrev == AppDestination.HOME) emptyList() else remaining,
+                    homePageIndex = when (resolvedPrev) {
+                        AppDestination.INBOX -> 1
+                        AppDestination.HOME -> 0
+                        else -> it.homePageIndex
+                    },
+                )
+            }
+            syncUiFromSessions()
+            return true
+        }
+
+        // 4. Fallback parent for non-root screens with empty stack
+        val fallback = when (cur.destination) {
+            AppDestination.HOME, AppDestination.ONBOARDING -> return false
+            AppDestination.DIFF, AppDestination.FILES, AppDestination.WEB_PREVIEW ->
+                if (cur.activeSessionKey != null) AppDestination.WORKSPACE else AppDestination.HOME
+            else -> AppDestination.HOME
+        }
+        _ui.update {
+            it.copy(
+                destination = fallback,
+                navigationBackStack = emptyList(),
+                homePageIndex = if (fallback == AppDestination.HOME) 0 else it.homePageIndex,
+            )
+        }
+        syncUiFromSessions()
+        return true
     }
 
     fun setShowConnectChooserSheet(show: Boolean) = _ui.update { it.copy(showConnectChooserSheet = show) }

@@ -990,23 +990,9 @@ object HcIcons {
         }
     }
 
-    fun forHostIcon(iconId: String): ImageVector = when (iconId.lowercase()) {
-        "terminal" -> Terminal
-        "laptop" -> Laptop
-        "cloud" -> Cloud
-        "cpu" -> Cpu
-        "database" -> Database
-        "globe" -> Globe
-        else -> Server
-    }
+    fun forHostIcon(@Suppress("UNUSED_PARAMETER") iconId: String): ImageVector = Server
 
     val hostIconOptions: List<Pair<String, String>> = listOf(
         "server" to "Server",
-        "terminal" to "Terminal",
-        "laptop" to "Laptop",
-        "cloud" to "Cloud",
-        "cpu" to "GPU / Node",
-        "database" to "Database",
-        "globe" to "Web Host",
     )
 }

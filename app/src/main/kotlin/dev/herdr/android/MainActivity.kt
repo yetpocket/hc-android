@@ -105,7 +105,7 @@ class MainActivity : ComponentActivity() {
             controller.focusTerminal(addr)
         }
         intent.dataString?.let { uri ->
-            if (uri.startsWith("hc://") || uri.startsWith("herdr://") || uri.startsWith("ssh://")) {
+            if (uri.startsWith("hc://") || uri.startsWith("herdr://") || uri.startsWith("ssh://") || uri.startsWith("tailscale://")) {
                 if (controller.importHostFromUri(uri)) {
                     controller.toast("Imported host from URI")
                 }

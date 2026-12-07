@@ -2,6 +2,7 @@ package dev.herdr.android.ui
 
 import android.net.Uri
 import android.provider.OpenableColumns
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
@@ -80,7 +81,9 @@ import dev.herdr.core.terminal.KeyEncoder
 import dev.herdr.core.terminal.SpecialKey
 import dev.herdr.core.terminal.TerminalTheme
 import dev.herdr.core.terminal.TerminalThemes
+import dev.herdr.core.transport.HostProfile
 import dev.herdr.core.transport.MoshNativeClient
+import dev.herdr.core.transport.TransportMode
 import kotlinx.coroutines.launch
 
 @Composable
@@ -150,6 +153,15 @@ fun HcAppRoot(controller: AppController) {
         ui.toastMessage?.let { msg ->
             snackbarHostState.showSnackbar(msg)
             controller.clearToast()
+        }
+    }
+
+    // Intercept Android back gesture / back button to step back cleanly instead of exiting the app
+    BackHandler(enabled = !ui.isAppLocked && (drawerState.isOpen || controller.canNavigateBack(ui))) {
+        if (drawerState.isOpen) {
+            scope.launch { drawerState.close() }
+        } else {
+            controller.navigateBack()
         }
     }
 
@@ -263,17 +275,7 @@ fun HcAppRoot(controller: AppController) {
                             else -> {
                                 SubScreenHeader(
                                     title = ui.destination.title,
-                                    onBack = {
-                                        val backDest = when (ui.destination) {
-                                            AppDestination.DIFF, AppDestination.FILES, AppDestination.WEB_PREVIEW -> {
-                                                if (ui.activeSessionKey != null) AppDestination.WORKSPACE else AppDestination.HOME
-                                            }
-                                            AppDestination.INBOX_DETAIL -> AppDestination.HOME
-                                            AppDestination.HOST_PAIR -> ui.backStackDestination
-                                            else -> AppDestination.HOME
-                                        }
-                                        controller.navigate(backDest)
-                                    },
+                                    onBack = { controller.navigateBack() },
                                     onOpenPalette = { controller.setShowCommandPalette(true) },
                                 )
                             }
@@ -351,7 +353,7 @@ fun HcAppRoot(controller: AppController) {
                                     onDeny = { controller.approveOrDenyAgent(it.address, false, it.sessionKey) },
                                     onReply = { e, text -> controller.replyToAgent(e.address, text, e.sessionKey) },
                                     onArchive = controller::archiveInboxAgent,
-                                    onBack = { controller.navigate(AppDestination.HOME) },
+                                    onBack = { controller.navigateBack() },
                                 )
                             }
                             AppDestination.CONNECT -> {
@@ -364,10 +366,10 @@ fun HcAppRoot(controller: AppController) {
                                     bonjourServers = ui.bonjourServers,
                                     isScanningLan = ui.isScanningLan,
                                     testStatus = editTarget?.let { ui.hostTestResults[it.id] } ?: HostTestStatus.Idle,
-                                    onBack = { controller.navigate(ui.backStackDestination) },
+                                    onBack = { controller.navigateBack() },
                                     onSave = { saved ->
                                         controller.saveHost(saved)
-                                        controller.navigate(ui.backStackDestination)
+                                        controller.navigateBack()
                                     },
                                     onSaveAndConnect = { saved ->
                                         controller.saveHost(saved, showToast = false)
@@ -378,6 +380,10 @@ fun HcAppRoot(controller: AppController) {
                                     onOpenSshKeys = { controller.navigate(AppDestination.SSH_KEYS) },
                                     onForgetHostKey = controller::removeKnownHost,
                                     onToggleLanScan = controller::toggleBonjourLanScan,
+                                    tailscaleLocalStatus = ui.tailscaleLocalStatus,
+                                    tailnetPeers = ui.tailnetPeers,
+                                    tailnetPeersLoading = ui.tailnetPeersLoading,
+                                    onRefreshTailnetPeers = controller::refreshTailnetPeers,
                                 )
                             }
                             AppDestination.HOST_PAIR -> {
@@ -508,7 +514,7 @@ fun HcAppRoot(controller: AppController) {
                                 hostsCount = ui.hosts.size,
                                 keysCount = ui.sshKeys.size,
                                 knownHostsCount = ui.knownHosts.size,
-                                onBackToHome = { controller.navigate(AppDestination.HOME) },
+                                onBackToHome = { controller.navigateBack() },
                                 onOpenPalette = { controller.setShowCommandPalette(true) },
                                 onOpenHosts = { controller.navigate(AppDestination.HOSTS) },
                                 onOpenKeys = { controller.navigate(AppDestination.SSH_KEYS) },
@@ -573,7 +579,44 @@ fun HcAppRoot(controller: AppController) {
                     onPickPair = { controller.openHostPair(returnTo = ui.destination) },
                     onPickManualSsh = { controller.openConnectForm(null, returnTo = ui.destination) },
                     onPickLanScan = controller::openLocalSshScanner,
+                    onPickTailscaleSsh = controller::openTailnetPeersPicker,
                     onDismiss = { controller.setShowConnectChooserSheet(false) },
+                )
+            }
+
+            if (ui.showTailnetPeersSheet) {
+                TailnetPeersSheet(
+                    localStatus = ui.tailscaleLocalStatus,
+                    peers = ui.tailnetPeers,
+                    loading = ui.tailnetPeersLoading,
+                    onRefresh = controller::refreshTailnetPeers,
+                    onSelectPeer = { peer ->
+                        controller.closeTailnetPeersPicker()
+                        controller.openConnectForm(
+                            editingHost = HostProfile(
+                                name = peer.displayName,
+                                host = peer.sshTargetHost,
+                                port = 22,
+                                username = "root",
+                                transport = TransportMode.TAILSCALE_SSH,
+                            ),
+                            returnTo = ui.destination,
+                        )
+                    },
+                    onOpenManualTailscale = {
+                        controller.closeTailnetPeersPicker()
+                        controller.openConnectForm(
+                            editingHost = HostProfile(
+                                name = "",
+                                host = "",
+                                port = 22,
+                                username = "root",
+                                transport = TransportMode.TAILSCALE_SSH,
+                            ),
+                            returnTo = ui.destination,
+                        )
+                    },
+                    onDismiss = controller::closeTailnetPeersPicker,
                 )
             }
 

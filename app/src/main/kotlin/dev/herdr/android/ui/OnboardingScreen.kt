@@ -2,6 +2,7 @@ package dev.herdr.android.ui
 
 import android.Manifest
 import android.os.Build
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
@@ -102,6 +103,18 @@ fun OnboardingScreen(
     var configuredHost by remember { mutableStateOf<HostProfile?>(null) }
     var notificationsRequested by remember { mutableStateOf(false) }
 
+    val stepBack: () -> Unit = {
+        step = when (step) {
+            OnboardingStep.CONNECT_FORK -> OnboardingStep.INTENT
+            OnboardingStep.EASY_PAIR, OnboardingStep.SSH_SETUP -> OnboardingStep.CONNECT_FORK
+            OnboardingStep.VERIFY -> OnboardingStep.SSH_SETUP
+            OnboardingStep.NOTIFY -> if (configuredHost != null) OnboardingStep.VERIFY else OnboardingStep.CONNECT_FORK
+            OnboardingStep.INTENT -> OnboardingStep.INTENT
+        }
+    }
+
+    BackHandler(enabled = step != OnboardingStep.INTENT, onBack = stepBack)
+
     val stepIndex = when (step) {
         OnboardingStep.INTENT -> 0
         OnboardingStep.CONNECT_FORK -> 1
@@ -132,15 +145,7 @@ fun OnboardingScreen(
         ) {
             if (step != OnboardingStep.INTENT) {
                 Surface(
-                    onClick = {
-                        step = when (step) {
-                            OnboardingStep.CONNECT_FORK -> OnboardingStep.INTENT
-                            OnboardingStep.EASY_PAIR, OnboardingStep.SSH_SETUP -> OnboardingStep.CONNECT_FORK
-                            OnboardingStep.VERIFY -> OnboardingStep.SSH_SETUP
-                            OnboardingStep.NOTIFY -> if (configuredHost != null) OnboardingStep.VERIFY else OnboardingStep.CONNECT_FORK
-                            OnboardingStep.INTENT -> OnboardingStep.INTENT
-                        }
-                    },
+                    onClick = stepBack,
                     shape = RoundedCornerShape(10.dp),
                     color = palette.surface,
                     border = BorderStroke(0.8.dp, palette.border),
@@ -1027,6 +1032,7 @@ private fun OnboardingVerifyBody(
                             if (caps.hasHerdr) add("herdr-core")
                             if (caps.hasMosh) add("mosh-server")
                             if (caps.hasTmux) add("tmux")
+                            if (caps.hasTailscaleSsh) add("tailscale-ssh")
                             if (caps.hasEt) add("etterminal")
                         }.ifEmpty { listOf("Standard SSH PTY") }.joinToString(" · ")
                         else -> "Will fall back automatically to SSH PTY"

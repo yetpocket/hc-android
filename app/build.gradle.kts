@@ -14,7 +14,7 @@ android {
         minSdk = libs.versions.minSdk.get().toInt()
         targetSdk = libs.versions.targetSdk.get().toInt()
         versionCode = providers.gradleProperty("hcVersionCode").orNull?.toIntOrNull() ?: 1
-        versionName = providers.gradleProperty("hcVersionName").orNull?.takeIf { it.isNotBlank() } ?: "0.1.4"
+        versionName = providers.gradleProperty("hcVersionName").orNull?.takeIf { it.isNotBlank() } ?: "0.1.5"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         ndk {
             abiFilters += listOf("arm64-v8a")

@@ -42,7 +42,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -61,6 +63,7 @@ import dev.herdr.core.transport.HostProfile
 import dev.herdr.core.transport.HostUriParser
 import dev.herdr.core.transport.KnownHostPin
 import dev.herdr.core.transport.SshKeyRecord
+import dev.herdr.core.transport.TailscaleSsh
 import dev.herdr.core.transport.TransportMode
 
 /**
@@ -75,6 +78,7 @@ fun ConnectChooserSheet(
     onPickPair: () -> Unit,
     onPickManualSsh: () -> Unit,
     onPickLanScan: () -> Unit,
+    onPickTailscaleSsh: () -> Unit = {},
     onDismiss: () -> Unit,
 ) {
     val palette = LocalHcPalette.current
@@ -91,7 +95,7 @@ fun ConnectChooserSheet(
         ) {
             Text("Add Connection", fontSize = 20.sp, fontWeight = FontWeight.Bold, color = palette.fg)
             Text(
-                "Pair a host running Herdr or configure any SSH, Mosh, or tmux server.",
+                "Pair a host running Herdr or configure any SSH, Tailscale SSH, Mosh, or tmux server.",
                 fontSize = 13.sp,
                 color = palette.mutedFg,
             )
@@ -101,8 +105,17 @@ fun ConnectChooserSheet(
                 tint = palette.sidebarGreen,
                 badge = "FASTEST",
                 title = "Easy Pair with QR",
-                subtitle = "Scan a QR code or paste a herdr:// / ssh:// URI to add and configure automatically.",
+                subtitle = "Scan a QR code or paste a herdr:// / ssh:// / tailscale:// URI to add and configure automatically.",
                 onClick = onPickPair,
+            )
+
+            ChooserOptionCard(
+                icon = HcIcons.Shield,
+                tint = Color(0xFF0EA5E9),
+                badge = "TAILNET",
+                title = "Tailscale SSH",
+                subtitle = "Connect to *.ts.net or 100.x Tailnet peers with Tailscale SSH identity or Check Mode.",
+                onClick = onPickTailscaleSsh,
             )
 
             ChooserOptionCard(
@@ -192,14 +205,19 @@ fun ConnectScreen(
     onOpenSshKeys: () -> Unit,
     onForgetHostKey: (hostPort: String) -> Unit,
     onToggleLanScan: () -> Unit,
+    tailscaleLocalStatus: TailscaleSsh.LocalStatus = TailscaleSsh.LocalStatus(),
+    tailnetPeers: List<TailscaleSsh.TailscalePeer> = emptyList(),
+    tailnetPeersLoading: Boolean = false,
+    onRefreshTailnetPeers: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val palette = LocalHcPalette.current
-    val isEditing = initial != null
+    val context = LocalContext.current
+    val isEditing = initial != null && allHosts.any { it.id == initial.id }
     val base = initial ?: HostProfile(name = "", host = "", username = "root", transport = TransportMode.AUTO)
 
     var name by remember(base.id) { mutableStateOf(base.name) }
-    var icon by remember(base.id) { mutableStateOf(base.icon) }
+    var icon by remember(base.id) { mutableStateOf("server") }
     var host by remember(base.id) { mutableStateOf(base.host) }
     var port by remember(base.id) { mutableStateOf(base.port.toString()) }
     var username by remember(base.id) { mutableStateOf(base.username) }
@@ -222,6 +240,7 @@ fun ConnectScreen(
     var hookPort by remember(base.id) { mutableStateOf(if (base.hookPort > 0) base.hookPort.toString() else "") }
     var showAdvanced by remember { mutableStateOf(base.jumpHostId != null || base.agentForwarding || base.moshPortRange.isNotBlank()) }
     var showLanPicker by remember { mutableStateOf(false) }
+    var showTailnetPicker by remember { mutableStateOf(false) }
     var showKeyChooser by remember { mutableStateOf(false) }
     var validationError by remember { mutableStateOf<String?>(null) }
 
@@ -394,33 +413,46 @@ fun ConnectScreen(
                 }
             }
 
-            // Authentication
+            // Authentication (SSH Key / Password only)
             item {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     SectionLabel("Authentication")
                     InsetCard {
                         Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                             Row(
-                                modifier = Modifier.horizontalScroll(rememberScrollState()),
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
                             ) {
-                                AuthMethod.entries.forEach { method ->
+                                listOf(AuthMethod.SSH_KEY, AuthMethod.PASSWORD).forEach { method ->
                                     val sel = authMethod == method
                                     Surface(
                                         onClick = { authMethod = method },
                                         shape = RoundedCornerShape(9.dp),
                                         color = if (sel) palette.accent.copy(alpha = 0.16f) else palette.appBg,
                                         border = BorderStroke(0.85.dp, if (sel) palette.accent else palette.border),
+                                        modifier = Modifier.weight(1f),
                                     ) {
-                                        Text(
-                                            text = method.displayName,
-                                            fontSize = 12.sp,
-                                            fontWeight = if (sel) FontWeight.SemiBold else FontWeight.Normal,
-                                            color = if (sel) palette.accent else palette.fg,
-                                            modifier = Modifier.padding(horizontal = 11.dp, vertical = 7.dp),
-                                        )
+                                        Box(
+                                            modifier = Modifier.padding(horizontal = 11.dp, vertical = 8.dp),
+                                            contentAlignment = Alignment.Center,
+                                        ) {
+                                            Text(
+                                                text = method.displayName,
+                                                fontSize = 12.5.sp,
+                                                fontWeight = if (sel) FontWeight.SemiBold else FontWeight.Normal,
+                                                color = if (sel) palette.accent else palette.fg,
+                                            )
+                                        }
                                     }
                                 }
+                            }
+
+                            if (transport == TransportMode.TAILSCALE_SSH) {
+                                Text(
+                                    "Tailscale SSH authenticates via your Tailnet node identity first; SSH Key or Password is used only as fallback.",
+                                    fontSize = 11.5.sp,
+                                    color = Color(0xFF0EA5E9),
+                                )
                             }
 
                             when (authMethod) {
@@ -472,20 +504,6 @@ fun ConnectScreen(
                                             }
                                         },
                                         modifier = Modifier.fillMaxWidth(),
-                                    )
-                                }
-                                AuthMethod.NFC_PIV_SMARTCARD -> {
-                                    Text(
-                                        "Uses YubiKey PIV slot 9A over NFC ISO-7816 APDU. Hold your security key to the back of your phone when connecting.",
-                                        fontSize = 12.sp,
-                                        color = palette.mutedFg,
-                                    )
-                                }
-                                AuthMethod.KEYBOARD_INTERACTIVE -> {
-                                    Text(
-                                        "Prompts inline for OTP / PAM / 2FA challenges during SSH sign-in.",
-                                        fontSize = 12.sp,
-                                        color = palette.mutedFg,
                                     )
                                 }
                             }
@@ -550,6 +568,77 @@ fun ConnectScreen(
                                     singleLine = true,
                                     modifier = Modifier.fillMaxWidth(),
                                 )
+                            }
+                            if (transport == TransportMode.TAILSCALE_SSH || TailscaleSsh.isTailscaleAddressOrHost(host)) {
+                                val tsBlue = Color(0xFF0EA5E9)
+                                Surface(
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = tsBlue.copy(alpha = 0.09f),
+                                    border = BorderStroke(0.8.dp, tsBlue.copy(alpha = 0.35f)),
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically,
+                                        ) {
+                                            Row(horizontalArrangement = Arrangement.spacedBy(7.dp), verticalAlignment = Alignment.CenterVertically) {
+                                                Box(
+                                                    modifier = Modifier
+                                                        .size(8.dp)
+                                                        .clip(CircleShape)
+                                                        .background(if (tailscaleLocalStatus.isTailscaleDetected) StatusColors.Done else StatusColors.Working)
+                                                )
+                                                Text(
+                                                    text = when {
+                                                        tailscaleLocalStatus.isTailscaleDetected ->
+                                                            "Tailscale active · ${tailscaleLocalStatus.primaryIp ?: "VPN"}"
+                                                        tailscaleLocalStatus.isVpnActive ->
+                                                            "VPN active (verify Tailscale is running)"
+                                                        else ->
+                                                            "Tailscale VPN not detected"
+                                                    },
+                                                    fontSize = 12.sp,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    color = palette.fg,
+                                                )
+                                            }
+                                            CompactBadge("TAILSCALE SSH", tsBlue)
+                                        }
+                                        Text(
+                                            text = "Connect directly to *.ts.net MagicDNS names or 100.64.0.0/10 Tailscale IPs. Supports passwordless Tailnet auth and browser Check Mode.",
+                                            fontSize = 11.5.sp,
+                                            lineHeight = 16.sp,
+                                            color = palette.mutedFg,
+                                        )
+                                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                                            OutlinedButton(
+                                                onClick = {
+                                                    showTailnetPicker = true
+                                                    onRefreshTailnetPeers()
+                                                },
+                                                modifier = Modifier.weight(1f),
+                                            ) {
+                                                Text("Browse Tailnet Peers", fontSize = 11.5.sp)
+                                            }
+                                            if (!tailscaleLocalStatus.isTailscaleDetected && tailscaleLocalStatus.isTailscaleAppInstalled) {
+                                                OutlinedButton(
+                                                    onClick = {
+                                                        runCatching {
+                                                            context.packageManager
+                                                                .getLaunchIntentForPackage(TailscaleSsh.TAILSCALE_ANDROID_PACKAGE)
+                                                                ?.let { context.startActivity(it) }
+                                                        }
+                                                    },
+                                                    modifier = Modifier.weight(1f),
+                                                ) {
+                                                    Text("Open Tailscale", fontSize = 11.5.sp)
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -803,6 +892,27 @@ fun ConnectScreen(
         )
     }
 
+    if (showTailnetPicker) {
+        TailnetPeersSheet(
+            localStatus = tailscaleLocalStatus,
+            peers = tailnetPeers,
+            loading = tailnetPeersLoading,
+            onRefresh = onRefreshTailnetPeers,
+            onSelectPeer = { peer ->
+                if (name.isBlank()) name = peer.displayName
+                host = peer.sshTargetHost
+                port = "22"
+                transport = TransportMode.TAILSCALE_SSH
+                showTailnetPicker = false
+            },
+            onOpenManualTailscale = {
+                transport = TransportMode.TAILSCALE_SSH
+                showTailnetPicker = false
+            },
+            onDismiss = { showTailnetPicker = false },
+        )
+    }
+
     if (showKeyChooser) {
         SshKeyChooserDialog(
             keys = sshKeys,
@@ -883,6 +993,175 @@ fun LocalSshServersSheet(
                         if (idx < servers.lastIndex) HorizontalDivider(color = palette.border)
                     }
                 }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun TailnetPeersSheet(
+    localStatus: TailscaleSsh.LocalStatus,
+    peers: List<TailscaleSsh.TailscalePeer>,
+    loading: Boolean,
+    onRefresh: () -> Unit,
+    onSelectPeer: (TailscaleSsh.TailscalePeer) -> Unit,
+    onOpenManualTailscale: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val palette = LocalHcPalette.current
+    val context = LocalContext.current
+    val tsBlue = Color(0xFF0EA5E9)
+
+    ModalBottomSheet(onDismissRequest = onDismiss, containerColor = palette.surface) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 20.dp)
+                .padding(bottom = 28.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text("Tailscale SSH", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = palette.fg)
+                if (loading) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                        CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp, color = tsBlue)
+                        Text("Discovering…", fontSize = 12.sp, color = tsBlue)
+                    }
+                } else {
+                    TextButton(onClick = onRefresh) {
+                        Text("Refresh", fontSize = 12.sp, color = tsBlue)
+                    }
+                }
+            }
+
+            // Local Android Tailscale VPN status summary
+            InsetCard(borderColor = tsBlue.copy(alpha = 0.35f)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(9.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(9.dp)
+                                .clip(CircleShape)
+                                .background(if (localStatus.isTailscaleDetected) StatusColors.Done else StatusColors.Working)
+                        )
+                        Column {
+                            Text(
+                                text = if (localStatus.isTailscaleDetected) "Tailscale VPN Connected" else "Tailscale VPN Inactive",
+                                fontSize = 13.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = palette.fg,
+                            )
+                            Text(
+                                text = localStatus.primaryIp
+                                    ?: if (localStatus.isTailscaleAppInstalled) "Start Tailscale on Android to reach your tailnet."
+                                    else "Install Tailscale for Android to connect over 100.x / *.ts.net.",
+                                fontSize = 11.5.sp,
+                                fontFamily = if (localStatus.primaryIp != null) JetBrainsMonoFamily else null,
+                                color = palette.mutedFg,
+                            )
+                        }
+                    }
+                    if (!localStatus.isTailscaleDetected && localStatus.isTailscaleAppInstalled) {
+                        OutlinedButton(
+                            onClick = {
+                                runCatching {
+                                    context.packageManager
+                                        .getLaunchIntentForPackage(TailscaleSsh.TAILSCALE_ANDROID_PACKAGE)
+                                        ?.let { context.startActivity(it) }
+                                }
+                            }
+                        ) { Text("Open", fontSize = 12.sp) }
+                    }
+                }
+            }
+
+            if (peers.isEmpty()) {
+                InsetCard {
+                    Column(
+                        modifier = Modifier.fillMaxWidth().padding(18.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Icon(HcIcons.Shield, null, tint = tsBlue, modifier = Modifier.size(24.dp))
+                        Text("Enter any Tailnet host or MagicDNS name", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = palette.fg)
+                        Text(
+                            "Connect directly to a host running `tailscale up --ssh` using its MagicDNS name (e.g. devbox.tailnet.ts.net) or 100.x Tailscale IP. Once connected, online tailnet peers appear here automatically.",
+                            fontSize = 12.sp,
+                            lineHeight = 17.sp,
+                            color = palette.mutedFg,
+                        )
+                    }
+                }
+            } else {
+                InsetCard {
+                    peers.take(12).forEachIndexed { idx, peer ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { onSelectPeer(peer) }
+                                .padding(horizontal = 14.dp, vertical = 12.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(8.dp)
+                                        .clip(CircleShape)
+                                        .background(if (peer.online) StatusColors.Done else palette.subtleFg)
+                                )
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                                        Text(
+                                            text = peer.displayName,
+                                            fontSize = 14.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = palette.fg,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                        peer.os?.let { os -> CompactBadge(os.uppercase(), tsBlue) }
+                                    }
+                                    Text(
+                                        text = peer.sshTargetHost,
+                                        fontSize = 11.5.sp,
+                                        fontFamily = JetBrainsMonoFamily,
+                                        color = palette.mutedFg,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
+                            Text("Select", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = tsBlue)
+                        }
+                        if (idx < peers.take(12).lastIndex) HorizontalDivider(color = palette.border)
+                    }
+                }
+            }
+
+            Button(
+                onClick = onOpenManualTailscale,
+                modifier = Modifier.fillMaxWidth().height(46.dp),
+                shape = RoundedCornerShape(12.dp),
+            ) {
+                Text("Configure Tailscale SSH Host", fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
             }
         }
     }

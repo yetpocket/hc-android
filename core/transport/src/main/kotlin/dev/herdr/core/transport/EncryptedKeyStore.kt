@@ -29,7 +29,7 @@ class EncryptedKeyStore(private val context: Context) {
         val knownHosts: List<KnownHostPin> = emptyList(),
     )
 
-    private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
+    private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true; coerceInputValues = true }
     private val vaultFile: File get() = File(context.filesDir, "hc_vault.enc")
 
     private val aead: Aead by lazy {

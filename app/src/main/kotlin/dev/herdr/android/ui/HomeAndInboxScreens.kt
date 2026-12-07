@@ -674,6 +674,7 @@ private fun transportTint(mode: TransportMode): Color = when (mode) {
     TransportMode.MOSH -> Color(0xFF14B8A6) // teal
     TransportMode.HERDR_CORE -> Color(0xFF8B5CF6) // violet
     TransportMode.SSH_SHELL -> Color(0xFF3B82F6) // blue
+    TransportMode.TAILSCALE_SSH -> Color(0xFF0EA5E9) // tailscale cyan-blue
     TransportMode.TMUX -> Color(0xFFF59E0B) // amber
     TransportMode.ETERNAL_TERMINAL -> Color(0xFF6366F1) // indigo
     TransportMode.AUTO -> Color(0xFF38BDF8) // sky

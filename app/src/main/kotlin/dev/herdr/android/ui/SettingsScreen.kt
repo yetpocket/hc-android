@@ -1,5 +1,6 @@
 package dev.herdr.android.ui
 
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -103,6 +104,10 @@ fun SettingsScreen(
 ) {
     val palette = LocalHcPalette.current
     var subPage by remember(initialSubPage) { mutableStateOf(initialSubPage) }
+
+    BackHandler(enabled = subPage != SettingsSubPage.OVERVIEW) {
+        subPage = SettingsSubPage.OVERVIEW
+    }
 
     Column(modifier = modifier.fillMaxSize().background(palette.appBg)) {
         // Single unified navigation header (eliminates stacked headers on sub-pages)

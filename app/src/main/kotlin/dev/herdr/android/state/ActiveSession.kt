@@ -56,6 +56,14 @@ sealed class AuthPromptRequest {
         val existingPin: KnownHostPin?,
         val onDecision: (accepted: Boolean, pin: Boolean) -> Unit,
     ) : AuthPromptRequest()
+
+    data class TailscaleCheck(
+        override val sessionKey: String,
+        override val hostName: String,
+        val message: String,
+        val checkUrl: String?,
+        val onCancel: () -> Unit,
+    ) : AuthPromptRequest()
 }
 
 sealed class HostTestStatus {

@@ -1,5 +1,7 @@
 package dev.herdr.android.ui
 
+import android.content.Intent
+import android.net.Uri
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -39,6 +41,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
@@ -372,6 +377,88 @@ fun SessionAuthenticationOverlay(
                                 modifier = Modifier.weight(1f),
                                 colors = ButtonDefaults.buttonColors(containerColor = StatusColors.Blocked, contentColor = Color.White),
                             ) { Text("Trust & Pin") }
+                        }
+                    }
+                }
+
+                is AuthPromptRequest.TailscaleCheck -> {
+                    val context = LocalContext.current
+                    val clipboard = LocalClipboardManager.current
+                    Column(modifier = Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(9.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Icon(HcIcons.Shield, null, tint = Color(0xFF0EA5E9), modifier = Modifier.size(22.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("Tailscale SSH Check", fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = palette.fg)
+                                Text(request.hostName, fontSize = 12.sp, fontFamily = JetBrainsMonoFamily, color = palette.mutedFg)
+                            }
+                            CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = Color(0xFF0EA5E9))
+                        }
+                        Text(
+                            text = "This Tailscale SSH server requires an additional authentication check before opening your session.",
+                            fontSize = 12.5.sp,
+                            lineHeight = 18.sp,
+                            color = palette.fg,
+                        )
+                        if (request.checkUrl != null) {
+                            Surface(
+                                shape = RoundedCornerShape(9.dp),
+                                color = palette.appBg,
+                                border = BorderStroke(0.8.dp, palette.border),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Text(
+                                    text = request.checkUrl,
+                                    fontSize = 11.sp,
+                                    fontFamily = JetBrainsMonoFamily,
+                                    color = Color(0xFF0EA5E9),
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.padding(10.dp),
+                                )
+                            }
+                        } else if (request.message.isNotBlank()) {
+                            Surface(
+                                shape = RoundedCornerShape(9.dp),
+                                color = palette.appBg,
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Text(
+                                    text = request.message,
+                                    fontSize = 11.sp,
+                                    fontFamily = JetBrainsMonoFamily,
+                                    color = palette.mutedFg,
+                                    modifier = Modifier.padding(10.dp),
+                                )
+                            }
+                        }
+                        if (request.checkUrl != null) {
+                            Button(
+                                onClick = {
+                                    runCatching {
+                                        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(request.checkUrl))
+                                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                        context.startActivity(intent)
+                                    }
+                                },
+                                modifier = Modifier.fillMaxWidth(),
+                                shape = RoundedCornerShape(10.dp),
+                            ) {
+                                Icon(HcIcons.Globe, null, modifier = Modifier.size(15.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("Authorize in Browser", fontWeight = FontWeight.SemiBold)
+                            }
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                            if (request.checkUrl != null) {
+                                OutlinedButton(
+                                    onClick = { clipboard.setText(AnnotatedString(request.checkUrl)) },
+                                    modifier = Modifier.weight(1f),
+                                ) { Text("Copy URL") }
+                            }
+                            OutlinedButton(
+                                onClick = request.onCancel,
+                                modifier = Modifier.weight(1f),
+                            ) { Text("Cancel") }
                         }
                     }
                 }

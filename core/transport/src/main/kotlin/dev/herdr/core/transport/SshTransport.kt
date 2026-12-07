@@ -219,13 +219,28 @@ class SshConnection(
                 if (eq > 0) line.substring(0, eq).trim() to line.substring(eq + 1).trim() else null
             }
             .toMap()
+        val hasTailscaleSsh = runCatching {
+            val prefsOut = execCommand(TailscaleSsh.buildRemoteTailscaleSshPrefsCommand(), timeoutMs = 4_000).stdout
+            prefsOut.isNotBlank() && TailscaleSsh.parseTailscaleSshEnabled(prefsOut)
+        }.getOrDefault(false)
         return HostCapabilities(
             remoteHostname = map["HOST"].orEmpty(),
             hasHerdr = map["HC"] == "1",
             hasMosh = map["MOSH"] == "1",
             hasTmux = map["TMUX"] == "1",
             hasEt = map["ET"] == "1",
+            hasTailscaleSsh = hasTailscaleSsh,
         )
+    }
+
+    /**
+     * Discovers Tailscale peers visible from this remote host using `tailscale status --json`.
+     */
+    suspend fun discoverTailnetPeers(): List<TailscaleSsh.TailscalePeer> {
+        val out = execCommand(TailscaleSsh.buildRemoteTailscaleStatusCommand(), timeoutMs = 6_000).stdout
+        if (out.isBlank()) return emptyList()
+        val status = TailscaleSsh.parseTailscaleStatus(out) ?: return emptyList()
+        return TailscaleSsh.connectablePeers(status)
     }
 
     /**
@@ -468,6 +483,7 @@ object SshConnector {
         onHostKeyVerify: (String, String, String, KnownHostPin?) -> HostKeyPromptResult =
             { _, _, _, existing -> HostKeyPromptResult(accepted = existing == null, pin = existing == null) },
         onHostKeyPinned: (KnownHostPin) -> Unit = {},
+        onAuthBanner: ((message: String, checkUrl: String?) -> Unit)? = null,
     ): HostProbeResult = withContext(Dispatchers.IO) {
         val startMs = System.currentTimeMillis()
         try {
@@ -481,6 +497,7 @@ object SshConnector {
                 knownPins = knownPins,
                 onHostKeyVerify = onHostKeyVerify,
                 onHostKeyPinned = onHostKeyPinned,
+                onAuthBanner = onAuthBanner,
             )
             val rtt = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
             val caps = runCatching { conn.probeCapabilities() }.getOrDefault(HostCapabilities())
@@ -522,14 +539,19 @@ object SshConnector {
             { _, _, _, existing -> HostKeyPromptResult(accepted = existing == null, pin = existing == null) },
         onHostKeyPinned: (KnownHostPin) -> Unit = {},
         onKeyboardInteractive: ((prompt: String) -> String?)? = null,
+        onAuthBanner: ((message: String, checkUrl: String?) -> Unit)? = null,
+        onCancelHandle: ((cancel: () -> Unit) -> Unit)? = null,
     ): SshConnection = withContext(Dispatchers.IO) {
         val jsch = JSch()
         var jumpSession: Session? = null
         var targetHost = host.host
         var targetPort = host.port
+        val isTailscaleSession = host.transport == TransportMode.TAILSCALE_SSH ||
+            TailscaleSsh.isTailscaleAddressOrHost(host.host)
+        val connectTimeoutMs = if (isTailscaleSession) 90_000 else 15_000
 
         if (jumpHost != null) {
-            jumpSession = createSession(jsch, jumpHost, "${jumpHost.host}:${jumpHost.port}", jumpKey, null, null, knownPins, onHostKeyVerify, onHostKeyPinned, onKeyboardInteractive)
+            jumpSession = createSession(jsch, jumpHost, "${jumpHost.host}:${jumpHost.port}", jumpKey, null, null, knownPins, onHostKeyVerify, onHostKeyPinned, onKeyboardInteractive, onAuthBanner)
             jumpSession.connect(15_000)
             val localTunnelPort = jumpSession.setPortForwardingL("127.0.0.1", 0, host.host, host.port)
             targetHost = "127.0.0.1"
@@ -548,9 +570,14 @@ object SshConnector {
             onHostKeyVerify = onHostKeyVerify,
             onHostKeyPinned = onHostKeyPinned,
             onKeyboardInteractive = onKeyboardInteractive,
+            onAuthBanner = onAuthBanner,
         )
+        onCancelHandle?.invoke {
+            runCatching { session.disconnect() }
+            runCatching { jumpSession?.disconnect() }
+        }
         try {
-            session.connect(15_000)
+            session.connect(connectTimeoutMs)
             SshConnection(host = host, session = session, jumpSession = jumpSession)
         } catch (t: Throwable) {
             runCatching { session.disconnect() }
@@ -570,6 +597,7 @@ object SshConnector {
         onHostKeyVerify: (String, String, String, KnownHostPin?) -> HostKeyPromptResult,
         onHostKeyPinned: (KnownHostPin) -> Unit,
         onKeyboardInteractive: ((String) -> String?)?,
+        onAuthBanner: ((message: String, checkUrl: String?) -> Unit)?,
     ): Session {
         // Install fail-closed TOFU HostKeyRepository BEFORE handshake so credentials are never sent to a MITM host
         jsch.setHostKeyRepository(
@@ -580,7 +608,7 @@ object SshConnector {
                 onHostKeyPinned = onHostKeyPinned,
             )
         )
-        if ((host.authMethod == AuthMethod.SSH_KEY || host.authMethod == AuthMethod.NFC_PIV_SMARTCARD) && key != null) {
+        if (host.authMethod == AuthMethod.SSH_KEY && key != null) {
             jsch.addIdentity(
                 key.name,
                 key.privateKeyPem.toByteArray(Charsets.UTF_8),
@@ -593,13 +621,15 @@ object SshConnector {
         if (effectivePassword.isNotEmpty() && (host.authMethod == AuthMethod.PASSWORD || passwordOverride != null)) {
             session.setPassword(effectivePassword)
         }
+        val preferredAuth = when {
+            host.transport == TransportMode.TAILSCALE_SSH -> "none,keyboard-interactive,publickey,password"
+            host.authMethod == AuthMethod.SSH_KEY -> "publickey,keyboard-interactive,password"
+            else -> "password,keyboard-interactive,publickey"
+        }
         val config = Properties().apply {
             put("StrictHostKeyChecking", "yes")
-            put("PreferredAuthentications", when (host.authMethod) {
-                AuthMethod.SSH_KEY, AuthMethod.NFC_PIV_SMARTCARD -> "publickey,keyboard-interactive,password"
-                AuthMethod.PASSWORD -> "password,keyboard-interactive,publickey"
-                AuthMethod.KEYBOARD_INTERACTIVE -> "keyboard-interactive,password,publickey"
-            })
+            put("enable_auth_none", "yes")
+            put("PreferredAuthentications", preferredAuth)
         }
         session.setConfig(config)
         session.serverAliveInterval = 20_000
@@ -610,7 +640,12 @@ object SshConnector {
             override fun promptPassword(message: String?): Boolean = effectivePassword.isNotEmpty()
             override fun promptPassphrase(message: String?): Boolean = !passphrase.isNullOrEmpty()
             override fun promptYesNo(message: String?): Boolean = false
-            override fun showMessage(message: String?) {}
+            override fun showMessage(message: String?) {
+                val msg = message?.trim().orEmpty()
+                if (msg.isNotEmpty()) {
+                    onAuthBanner?.invoke(msg, TailscaleSsh.extractTailscaleCheckUrl(msg))
+                }
+            }
             override fun promptKeyboardInteractive(
                 destination: String?,
                 name: String?,
@@ -618,7 +653,18 @@ object SshConnector {
                 prompt: Array<out String>?,
                 echo: BooleanArray?,
             ): Array<String>? {
+                val bannerText = listOfNotNull(name, instruction)
+                    .map { it.trim() }
+                    .filter { it.isNotEmpty() }
+                    .joinToString("\n")
+                if (bannerText.isNotEmpty()) {
+                    val checkUrl = TailscaleSsh.extractTailscaleCheckUrl(bannerText)
+                    if (checkUrl != null || TailscaleSsh.isTailscaleCheckBanner(bannerText)) {
+                        onAuthBanner?.invoke(bannerText, checkUrl)
+                    }
+                }
                 val p = prompt ?: return emptyArray()
+                if (p.isEmpty()) return emptyArray()
                 return Array(p.size) { idx ->
                     onKeyboardInteractive?.invoke(p[idx]) ?: effectivePassword
                 }

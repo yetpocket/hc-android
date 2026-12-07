@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import android.webkit.WebResourceRequest
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -571,6 +572,12 @@ fun WebPreviewScreen(
     var portInput by remember { mutableStateOf("3000") }
     var urlInput by remember(gateway.webPreviewUrl) { mutableStateOf(gateway.webPreviewUrl) }
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
+    var canWebGoBack by remember { mutableStateOf(false) }
+
+    BackHandler(enabled = canWebGoBack) {
+        webViewRef?.goBack()
+        canWebGoBack = webViewRef?.canGoBack() == true
+    }
 
     Column(modifier = modifier.fillMaxSize().background(palette.appBg)) {
         // Running Dev Servers & Browser Address Bar
@@ -715,6 +722,16 @@ fun WebPreviewScreen(
                                 val allowed = scheme == "https" ||
                                     (scheme == "http" && (host == "127.0.0.1" || host == "localhost"))
                                 return !allowed
+                            }
+
+                            override fun doUpdateVisitedHistory(view: WebView?, url: String?, isReload: Boolean) {
+                                super.doUpdateVisitedHistory(view, url, isReload)
+                                canWebGoBack = view?.canGoBack() == true
+                            }
+
+                            override fun onPageFinished(view: WebView?, url: String?) {
+                                super.onPageFinished(view, url)
+                                canWebGoBack = view?.canGoBack() == true
                             }
                         }
                         if (isAllowedPreviewUrl(gateway.webPreviewUrl)) {

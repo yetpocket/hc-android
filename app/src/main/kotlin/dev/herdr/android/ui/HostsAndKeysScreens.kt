@@ -295,6 +295,7 @@ private fun HostManagerRow(
                             if (testStatus.capabilities.hasHerdr) add("herdr")
                             if (testStatus.capabilities.hasMosh) add("mosh")
                             if (testStatus.capabilities.hasTmux) add("tmux")
+                            if (testStatus.capabilities.hasTailscaleSsh) add("tailscale-ssh")
                         }.joinToString(", ")
                         Text(
                             text = "OK · ${testStatus.rttMs}ms${if (tools.isNotEmpty()) " · $tools" else ""}",

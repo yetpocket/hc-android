@@ -16,6 +16,7 @@ enum class TransportMode(val displayName: String, val badge: String) {
     HERDR_CORE("Herdr Core (hc connect)", "herdr"),
     MOSH("Mosh (Roaming UDP)", "mosh"),
     SSH_SHELL("SSH Terminal", "ssh"),
+    TAILSCALE_SSH("Tailscale SSH", "tailscale"),
     TMUX("SSH + tmux", "tmux"),
     ETERNAL_TERMINAL("Eternal Terminal (ET)", "et"),
 }
@@ -24,8 +25,6 @@ enum class TransportMode(val displayName: String, val badge: String) {
 enum class AuthMethod(val displayName: String) {
     SSH_KEY("SSH Key"),
     PASSWORD("Password"),
-    KEYBOARD_INTERACTIVE("Keyboard-Interactive / 2FA"),
-    NFC_PIV_SMARTCARD("NFC YubiKey PIV"),
 }
 
 @Serializable
@@ -54,7 +53,7 @@ data class PortForwardRule(
 data class HostProfile(
     val id: String = UUID.randomUUID().toString(),
     val name: String,
-    val icon: String = "server", // server | terminal | laptop | cloud | cpu | database | globe
+    val icon: String = "server", // server
     val host: String,
     val port: Int = 22,
     val username: String = "root",
@@ -139,6 +138,7 @@ data class HostCapabilities(
     val hasMosh: Boolean = false,
     val hasTmux: Boolean = false,
     val hasEt: Boolean = false,
+    val hasTailscaleSsh: Boolean = false,
 )
 
 data class HostProbeResult(
@@ -176,7 +176,8 @@ object HostUriParser {
             text.startsWith("{") -> parseJson(text)
             text.startsWith("ssh://", ignoreCase = true) ||
                 text.startsWith("hc://", ignoreCase = true) ||
-                text.startsWith("herdr://", ignoreCase = true) -> parseUri(text)
+                text.startsWith("herdr://", ignoreCase = true) ||
+                text.startsWith("tailscale://", ignoreCase = true) -> parseUri(text)
             else -> {
                 val atIdx = text.indexOf('@')
                 val user = if (atIdx > 0) text.substring(0, atIdx) else "root"
@@ -213,6 +214,7 @@ object HostUriParser {
             "mosh" -> TransportMode.MOSH
             "et", "eternal" -> TransportMode.ETERNAL_TERMINAL
             "tmux" -> TransportMode.TMUX
+            "tailscale", "tailscale-ssh", "ts" -> TransportMode.TAILSCALE_SSH
             "ssh" -> TransportMode.SSH_SHELL
             else -> TransportMode.HERDR_CORE
         }
@@ -241,8 +243,13 @@ object HostUriParser {
             "mosh" -> TransportMode.MOSH
             "et" -> TransportMode.ETERNAL_TERMINAL
             "tmux" -> TransportMode.TMUX
+            "tailscale", "tailscale-ssh", "ts" -> TransportMode.TAILSCALE_SSH
             "ssh" -> TransportMode.SSH_SHELL
-            else -> if (uri.scheme.equals("ssh", true)) TransportMode.SSH_SHELL else TransportMode.HERDR_CORE
+            else -> when {
+                uri.scheme.equals("tailscale", true) -> TransportMode.TAILSCALE_SSH
+                uri.scheme.equals("ssh", true) -> TransportMode.SSH_SHELL
+                else -> TransportMode.HERDR_CORE
+            }
         }
         HostProfile(
             name = name,
