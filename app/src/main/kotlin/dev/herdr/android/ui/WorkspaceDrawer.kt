@@ -1,5 +1,6 @@
 package dev.herdr.android.ui
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -19,7 +20,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.HorizontalDivider
-import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Icon
 import androidx.compose.material3.ModalDrawerSheet
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
@@ -34,6 +35,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -48,10 +50,12 @@ import dev.herdr.core.herdr.TerminalRecord
 private enum class SidebarTab { SPACES, AGENTS }
 
 /**
- * Herdr-App (`hcapp`) & `hctui` aligned workspace navigation drawer:
- * - Dual-tab switcher: **Spaces** (machine-grouped, worktree-indented, expandable tabs, `+` new space)
- *   and **Agents** (priority-sorted: Blocked > Working > Done > Recently > Idle, task notes, pin, delete idle, peek).
- * - Quick links to Inbox, Hosts, SSH Keys, Diff, Files, Web Preview, and Settings.
+ * Redesigned Workspace Sidebar Drawer:
+ * - Connection header card + quick Home/Host access
+ * - Active tab pane controls (Split H, Split V, Zoom, Observe-Only, New Tab)
+ * - Dual-tab switcher: Spaces (machine-grouped, worktree-indented, nested tabs) &
+ *   Agents (priority-sorted with goal notes, pin, and idle cleanup)
+ * - Clean bottom navigation grid for Home, Inbox, Diff, Files, Preview, Hosts, Keys, Settings, & tmux/hc
  */
 @Composable
 fun WorkspaceDrawerContent(
@@ -59,11 +63,17 @@ fun WorkspaceDrawerContent(
     connectionStatus: ConnectionStatus,
     currentDestination: AppDestination,
     inboxCount: Int,
+    observeOnly: Boolean,
+    isPaneZoomed: Boolean,
     onSelectSpace: (String) -> Unit,
     onSelectTab: (String) -> Unit,
     onFocusTerminal: (String) -> Unit,
     onNewSpace: (name: String, folder: String, machine: String?) -> Unit,
     onNewTab: () -> Unit,
+    onSplitH: () -> Unit,
+    onSplitV: () -> Unit,
+    onToggleZoom: () -> Unit,
+    onToggleObserve: () -> Unit,
     onTogglePin: (String) -> Unit,
     onSetGoal: (String, String) -> Unit,
     onKillIdleAgent: (String) -> Unit,
@@ -71,37 +81,51 @@ fun WorkspaceDrawerContent(
     onNavigate: (AppDestination) -> Unit,
     onCloseDrawer: () -> Unit,
 ) {
+    val palette = LocalHcPalette.current
     var tab by remember { mutableStateOf(SidebarTab.SPACES) }
     var showNewSpaceDialog by remember { mutableStateOf(false) }
     var goalDialogTarget by remember { mutableStateOf<TerminalRecord?>(null) }
 
     ModalDrawerSheet(
-        modifier = Modifier.width(310.dp),
-        drawerContainerColor = MaterialTheme.colorScheme.surface,
+        modifier = Modifier.width(316.dp),
+        drawerContainerColor = palette.surface,
     ) {
         Column(modifier = Modifier.fillMaxHeight()) {
-            // Header with connection badge
+            // Connection Header
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .background(MaterialTheme.colorScheme.background)
-                    .padding(horizontal = 14.dp, vertical = 14.dp)
+                    .background(palette.appBg)
+                    .padding(horizontal = 14.dp, vertical = 14.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text(
-                        text = "▤ Herdr",
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.Bold,
-                        color = MaterialTheme.colorScheme.onBackground,
-                    )
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Box(
+                            modifier = Modifier
+                                .size(28.dp)
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(palette.accent.copy(alpha = 0.18f)),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(HcIcons.Terminal, null, tint = palette.accent, modifier = Modifier.size(15.dp))
+                        }
+                        Text(
+                            text = "Herdr",
+                            fontSize = 17.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = palette.fg,
+                        )
+                    }
                     Surface(
                         onClick = { onNavigate(AppDestination.HOSTS); onCloseDrawer() },
-                        shape = RoundedCornerShape(10.dp),
-                        color = MaterialTheme.colorScheme.primary.copy(alpha = 0.15f),
+                        shape = RoundedCornerShape(9.dp),
+                        color = palette.accent.copy(alpha = 0.16f),
+                        border = BorderStroke(0.8.dp, palette.accent.copy(alpha = 0.35f)),
                     ) {
                         Text(
                             text = when (connectionStatus) {
@@ -110,59 +134,62 @@ fun WorkspaceDrawerContent(
                                 is ConnectionStatus.Connected -> connectionStatus.host.name
                                 is ConnectionStatus.Error -> "Offline"
                             },
-                            color = MaterialTheme.colorScheme.primary,
+                            color = palette.accent,
                             fontSize = 11.sp,
                             fontFamily = JetBrainsMonoFamily,
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
                         )
                     }
                 }
-                Spacer(Modifier.height(4.dp))
-                Text(
-                    text = when (connectionStatus) {
-                        is ConnectionStatus.Demo -> "Local Interactive Demo · Tap host pill to connect"
-                        is ConnectionStatus.Connecting -> connectionStatus.detail
-                        is ConnectionStatus.Connected -> connectionStatus.detail
-                        is ConnectionStatus.Error -> connectionStatus.message
-                    },
-                    fontSize = 11.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
+
+                // Active Pane Quick Actions Strip (Split H / Split V / Zoom / Observe / + Tab)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                ) {
+                    DrawerActionChip(HcIcons.SplitH, "Split R", false, Modifier.weight(1f)) { onSplitH(); onCloseDrawer() }
+                    DrawerActionChip(HcIcons.SplitV, "Split D", false, Modifier.weight(1f)) { onSplitV(); onCloseDrawer() }
+                    DrawerActionChip(HcIcons.Zoom, "Zoom", isPaneZoomed, Modifier.weight(1f)) { onToggleZoom(); onCloseDrawer() }
+                    DrawerActionChip(HcIcons.Eye, "Watch", observeOnly, Modifier.weight(1f)) { onToggleObserve(); onCloseDrawer() }
+                }
             }
+
+            HorizontalDivider(color = palette.border)
 
             // Spaces | Agents segmented toggle
-            Row(
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = palette.appBg,
+                border = BorderStroke(0.8.dp, palette.border),
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 10.dp, vertical = 8.dp),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
             ) {
-                val agentsCount = workspace.sortedAgents().size
-                SegmentButton(
-                    label = "Spaces (${workspace.spaces.size})",
-                    selected = tab == SidebarTab.SPACES,
-                    modifier = Modifier.weight(1f),
-                    onClick = { tab = SidebarTab.SPACES },
-                )
-                SegmentButton(
-                    label = "Agents ($agentsCount)",
-                    selected = tab == SidebarTab.AGENTS,
-                    modifier = Modifier.weight(1f),
-                    onClick = { tab = SidebarTab.AGENTS },
-                )
+                Row(modifier = Modifier.padding(3.dp), horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+                    val agentsCount = workspace.sortedAgents().size
+                    SegmentButton(
+                        label = "Spaces (${workspace.spaces.size})",
+                        selected = tab == SidebarTab.SPACES,
+                        modifier = Modifier.weight(1f),
+                        onClick = { tab = SidebarTab.SPACES },
+                    )
+                    SegmentButton(
+                        label = "Agents ($agentsCount)",
+                        selected = tab == SidebarTab.AGENTS,
+                        modifier = Modifier.weight(1f),
+                        onClick = { tab = SidebarTab.AGENTS },
+                    )
+                }
             }
 
-            HorizontalDivider(color = MaterialTheme.colorScheme.outline)
-
-            // Main scrollable list
+            // Main scrollable Spaces / Agents list
             LazyColumn(
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxWidth()
-                    .padding(horizontal = 8.dp, vertical = 6.dp),
-                verticalArrangement = Arrangement.spacedBy(4.dp),
+                    .padding(horizontal = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 if (tab == SidebarTab.SPACES) {
                     val grouped = workspace.spaces.groupBy { it.machine ?: "This machine" }
@@ -171,20 +198,25 @@ fun WorkspaceDrawerContent(
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .padding(horizontal = 6.dp, vertical = 6.dp),
+                                    .padding(horizontal = 6.dp, vertical = 5.dp),
                                 horizontalArrangement = Arrangement.SpaceBetween,
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
-                                Text(
-                                    text = "▤ $machineLabel",
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = MaterialTheme.colorScheme.primary,
-                                )
+                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    Icon(HcIcons.Server, null, tint = palette.accent, modifier = Modifier.size(13.dp))
+                                    Text(
+                                        text = machineLabel.uppercase(),
+                                        fontSize = 10.5.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        letterSpacing = 0.6.sp,
+                                        color = palette.mutedFg,
+                                    )
+                                }
                                 Text(
                                     text = "+ Space",
                                     fontSize = 11.sp,
-                                    color = MaterialTheme.colorScheme.primary,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = palette.accent,
                                     modifier = Modifier.clickable { showNewSpaceDialog = true },
                                 )
                             }
@@ -203,19 +235,13 @@ fun WorkspaceDrawerContent(
 
                     if (workspace.recentClosedSpaces.isNotEmpty()) {
                         item {
-                            Text(
-                                text = "RECENTLY CLOSED",
-                                fontSize = 10.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
-                            )
+                            SectionLabel("Recently Closed", modifier = Modifier.padding(top = 6.dp))
                         }
                         items(workspace.recentClosedSpaces.take(4)) { closed ->
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .clip(RoundedCornerShape(6.dp))
+                                    .clip(RoundedCornerShape(8.dp))
                                     .clickable {
                                         onNewSpace(closed.name, closed.folder, closed.machine)
                                         onCloseDrawer()
@@ -223,8 +249,8 @@ fun WorkspaceDrawerContent(
                                     .padding(horizontal = 10.dp, vertical = 6.dp),
                                 horizontalArrangement = Arrangement.SpaceBetween,
                             ) {
-                                Text("↺ ${closed.name}", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                Text("Reopen", fontSize = 11.sp, color = MaterialTheme.colorScheme.primary)
+                                Text(closed.name, fontSize = 12.sp, color = palette.mutedFg)
+                                Text("Reopen", fontSize = 11.sp, color = palette.accent)
                             }
                         }
                     }
@@ -233,9 +259,9 @@ fun WorkspaceDrawerContent(
                     if (agents.isEmpty()) {
                         item {
                             Text(
-                                text = "No coding agents detected yet. Launch Claude Code, Codex, OpenCode, or Pi inside a Herdr terminal.",
+                                text = "No coding agents detected yet. Launch Claude Code, Codex, or OpenCode inside a Herdr terminal.",
                                 fontSize = 12.sp,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                color = palette.mutedFg,
                                 modifier = Modifier.padding(12.dp),
                             )
                         }
@@ -253,46 +279,53 @@ fun WorkspaceDrawerContent(
                         }
                     }
                 }
+                item { Spacer(Modifier.height(6.dp)) }
             }
 
-            HorizontalDivider(color = MaterialTheme.colorScheme.outline)
+            HorizontalDivider(color = palette.border)
 
-            // Navigation Footer (Inbox, Diff, Files, Web Preview, Hosts, Keys, Settings)
+            // Bottom Navigation Footer
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .background(MaterialTheme.colorScheme.background.copy(alpha = 0.6f))
-                    .padding(horizontal = 8.dp, vertical = 8.dp),
-                verticalArrangement = Arrangement.spacedBy(2.dp),
+                    .background(palette.appBg.copy(alpha = 0.7f))
+                    .padding(horizontal = 10.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                DrawerNavItem(
-                    label = if (inboxCount > 0) "✦ Agent Inbox ($inboxCount)" else "✦ Agent Inbox",
-                    selected = currentDestination == AppDestination.INBOX,
-                    badgeColor = if (inboxCount > 0) StatusColors.Blocked else null,
-                ) { onNavigate(AppDestination.INBOX); onCloseDrawer() }
-
-                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                    DrawerMiniNav("Diff", currentDestination == AppDestination.DIFF, Modifier.weight(1f)) {
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                    DrawerMiniNav(HcIcons.Home, "Home", currentDestination == AppDestination.HOME, Modifier.weight(1f)) {
+                        onNavigate(AppDestination.HOME); onCloseDrawer()
+                    }
+                    DrawerMiniNav(
+                        HcIcons.Inbox,
+                        if (inboxCount > 0) "Inbox ($inboxCount)" else "Inbox",
+                        currentDestination == AppDestination.INBOX,
+                        Modifier.weight(1f),
+                        badgeColor = if (inboxCount > 0) StatusColors.Blocked else null,
+                    ) { onNavigate(AppDestination.INBOX); onCloseDrawer() }
+                    DrawerMiniNav(HcIcons.Layers, "Sessions", false, Modifier.weight(1f)) {
+                        onCloseDrawer(); onOpenMultiplexerPicker()
+                    }
+                }
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                    DrawerMiniNav(HcIcons.Diff, "Diff", currentDestination == AppDestination.DIFF, Modifier.weight(1f)) {
                         onNavigate(AppDestination.DIFF); onCloseDrawer()
                     }
-                    DrawerMiniNav("Files", currentDestination == AppDestination.FILES, Modifier.weight(1f)) {
+                    DrawerMiniNav(HcIcons.Folder, "Files", currentDestination == AppDestination.FILES, Modifier.weight(1f)) {
                         onNavigate(AppDestination.FILES); onCloseDrawer()
                     }
-                    DrawerMiniNav("Preview", currentDestination == AppDestination.WEB_PREVIEW, Modifier.weight(1f)) {
+                    DrawerMiniNav(HcIcons.Globe, "Preview", currentDestination == AppDestination.WEB_PREVIEW, Modifier.weight(1f)) {
                         onNavigate(AppDestination.WEB_PREVIEW); onCloseDrawer()
                     }
                 }
-                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                    DrawerMiniNav("Hosts", currentDestination == AppDestination.HOSTS, Modifier.weight(1f)) {
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                    DrawerMiniNav(HcIcons.Server, "Hosts", currentDestination == AppDestination.HOSTS, Modifier.weight(1f)) {
                         onNavigate(AppDestination.HOSTS); onCloseDrawer()
                     }
-                    DrawerMiniNav("Keys", currentDestination == AppDestination.SSH_KEYS, Modifier.weight(1f)) {
+                    DrawerMiniNav(HcIcons.Key, "Keys", currentDestination == AppDestination.SSH_KEYS, Modifier.weight(1f)) {
                         onNavigate(AppDestination.SSH_KEYS); onCloseDrawer()
                     }
-                    DrawerMiniNav("tmux/hc", false, Modifier.weight(1f)) {
-                        onCloseDrawer(); onOpenMultiplexerPicker()
-                    }
-                    DrawerMiniNav("Settings", currentDestination == AppDestination.SETTINGS, Modifier.weight(1f)) {
+                    DrawerMiniNav(HcIcons.Settings, "Settings", currentDestination == AppDestination.SETTINGS, Modifier.weight(1f)) {
                         onNavigate(AppDestination.SETTINGS); onCloseDrawer()
                     }
                 }
@@ -305,7 +338,8 @@ fun WorkspaceDrawerContent(
         var folder by remember { mutableStateOf("/srv/work") }
         AlertDialog(
             onDismissRequest = { showNewSpaceDialog = false },
-            title = { Text("New Herdr Space") },
+            containerColor = palette.surface,
+            title = { Text("New Herdr Space", color = palette.fg) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedTextField(value = name, onValueChange = { name = it }, label = { Text("Name (optional)") }, singleLine = true)
@@ -327,7 +361,8 @@ fun WorkspaceDrawerContent(
         var goalText by remember(target.address) { mutableStateOf(target.taskGoal.orEmpty()) }
         AlertDialog(
             onDismissRequest = { goalDialogTarget = null },
-            title = { Text("Task Note · ${target.address}") },
+            containerColor = palette.surface,
+            title = { Text("Task Note · ${target.address}", color = palette.fg) },
             text = {
                 OutlinedTextField(
                     value = goalText,
@@ -356,15 +391,16 @@ private fun SpaceRow(
     onSelectTab: (String) -> Unit,
     onNewTab: () -> Unit,
 ) {
+    val palette = LocalHcPalette.current
     val status = workspace.spaceStatus(space)
-    val startPad = if (space.isWorktree) 18.dp else 4.dp
+    val startPad = if (space.isWorktree) 14.dp else 0.dp
     Column(
         modifier = Modifier
             .fillMaxWidth()
             .padding(start = startPad)
-            .clip(RoundedCornerShape(8.dp))
-            .background(if (isActive) MaterialTheme.colorScheme.primary.copy(alpha = 0.14f) else Color.Transparent)
-            .padding(horizontal = 8.dp, vertical = 6.dp)
+            .clip(RoundedCornerShape(10.dp))
+            .background(if (isActive) palette.accent.copy(alpha = 0.13f) else palette.appBg.copy(alpha = 0.45f))
+            .padding(horizontal = 10.dp, vertical = 8.dp)
     ) {
         Row(
             modifier = Modifier
@@ -373,51 +409,48 @@ private fun SpaceRow(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
-            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
-                Text(
-                    text = if (space.isWorktree) "↳ " else "H ",
-                    color = MaterialTheme.colorScheme.primary,
-                    fontFamily = JetBrainsMonoFamily,
-                    fontSize = 12.sp,
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(7.dp),
+                modifier = Modifier.weight(1f),
+            ) {
+                Icon(
+                    imageVector = if (space.isWorktree) HcIcons.GitBranch else HcIcons.Folder,
+                    contentDescription = null,
+                    tint = if (isActive) palette.accent else palette.mutedFg,
+                    modifier = Modifier.size(14.dp),
                 )
                 Text(
                     text = space.displayName(),
                     fontSize = 13.sp,
                     fontWeight = if (isActive) FontWeight.SemiBold else FontWeight.Medium,
-                    color = MaterialTheme.colorScheme.onSurface,
+                    color = palette.fg,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
                 if (!space.branch.isNullOrBlank()) {
-                    Spacer(Modifier.width(6.dp))
                     Text(
                         text = space.branch!!,
                         fontSize = 10.sp,
                         fontFamily = JetBrainsMonoFamily,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        color = palette.mutedFg,
                         maxLines = 1,
                     )
                 }
             }
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(7.dp)) {
                 if (status != AgentStatus.NONE) {
-                    Box(
-                        modifier = Modifier
-                            .size(8.dp)
-                            .clip(CircleShape)
-                            .background(StatusColors.forStatus(status))
-                    )
+                    Box(modifier = Modifier.size(7.dp).clip(CircleShape).background(StatusColors.forStatus(status)))
                 }
-                Text(
-                    text = "+",
-                    fontSize = 14.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.clickable(onClick = onNewTab).padding(horizontal = 3.dp),
+                Icon(
+                    imageVector = HcIcons.Plus,
+                    contentDescription = "New tab",
+                    tint = palette.mutedFg,
+                    modifier = Modifier.size(15.dp).clickable(onClick = onNewTab),
                 )
             }
         }
 
-        // Nested tabs (visible for active space or when busy)
         val visibleTabs = space.tabs.filter { it.settledAtMs == null }
         if (isActive || status == AgentStatus.BLOCKED || status == AgentStatus.WORKING) {
             visibleTabs.forEachIndexed { idx, t ->
@@ -426,30 +459,27 @@ private fun SpaceRow(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(start = 14.dp, top = 3.dp)
-                        .clip(RoundedCornerShape(6.dp))
-                        .background(if (tabSelected) MaterialTheme.colorScheme.background.copy(alpha = 0.8f) else Color.Transparent)
+                        .padding(start = 12.dp, top = 4.dp)
+                        .clip(RoundedCornerShape(7.dp))
+                        .background(if (tabSelected) palette.surface else Color.Transparent)
                         .clickable { onSelectTab(t.id) }
-                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                        .padding(horizontal = 8.dp, vertical = 5.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
-                    Text(
-                        text = "▸ ${t.displayName(idx)}",
-                        fontSize = 12.sp,
-                        fontFamily = JetBrainsMonoFamily,
-                        color = if (tabSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f),
-                    )
-                    if (tStatus != AgentStatus.NONE) {
-                        Box(
-                            modifier = Modifier
-                                .size(7.dp)
-                                .clip(CircleShape)
-                                .background(StatusColors.forStatus(tStatus))
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.weight(1f)) {
+                        Icon(HcIcons.Terminal, null, tint = if (tabSelected) palette.accent else palette.subtleFg, modifier = Modifier.size(12.dp))
+                        Text(
+                            text = t.displayName(idx),
+                            fontSize = 12.sp,
+                            fontFamily = JetBrainsMonoFamily,
+                            color = if (tabSelected) palette.accent else palette.mutedFg,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                         )
+                    }
+                    if (tStatus != AgentStatus.NONE) {
+                        Box(modifier = Modifier.size(6.dp).clip(CircleShape).background(StatusColors.forStatus(tStatus)))
                     }
                 }
             }
@@ -465,47 +495,44 @@ private fun AgentSidebarRow(
     onEditGoal: () -> Unit,
     onDeleteIdle: (() -> Unit)?,
 ) {
+    val palette = LocalHcPalette.current
     val status = agent.effectiveStatus()
+    val statusColor = StatusColors.forStatus(status)
     Surface(
         onClick = onClick,
-        shape = RoundedCornerShape(8.dp),
-        color = MaterialTheme.colorScheme.background.copy(alpha = 0.65f),
+        shape = RoundedCornerShape(10.dp),
+        color = palette.appBg.copy(alpha = 0.7f),
+        border = BorderStroke(0.75.dp, palette.border),
         modifier = Modifier.fillMaxWidth(),
     ) {
-        Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+        Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Box(
-                        modifier = Modifier
-                            .size(9.dp)
-                            .clip(CircleShape)
-                            .background(StatusColors.forStatus(status))
-                    )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Box(modifier = Modifier.size(8.dp).clip(CircleShape).background(statusColor))
                     Text(
                         text = agent.taskGoal ?: agent.title.ifBlank { agent.address },
-                        fontSize = 12.sp,
+                        fontSize = 12.5.sp,
                         fontWeight = FontWeight.SemiBold,
-                        color = MaterialTheme.colorScheme.onSurface,
+                        color = palette.fg,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
-                Text(
-                    text = status.wireWord.uppercase(),
-                    fontSize = 9.sp,
-                    fontFamily = JetBrainsMonoFamily,
-                    color = StatusColors.forStatus(status),
-                )
+                CompactBadge(label = status.wireWord.uppercase(), tint = statusColor)
             }
             if (!agent.taskSummary.isNullOrBlank()) {
                 Text(
                     text = agent.taskSummary!!,
                     fontSize = 11.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    color = palette.mutedFg,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                 )
@@ -519,31 +546,57 @@ private fun AgentSidebarRow(
                     text = "${agent.agentApp ?: "agent"} · ${agent.address}",
                     fontSize = 10.sp,
                     fontFamily = JetBrainsMonoFamily,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    color = palette.subtleFg,
                 )
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
                     Text(
-                        text = if (agent.pinned) "★" else "☆",
-                        fontSize = 12.sp,
-                        color = if (agent.pinned) StatusColors.Working else MaterialTheme.colorScheme.onSurfaceVariant,
+                        text = if (agent.pinned) "Pinned" else "Pin",
+                        fontSize = 10.5.sp,
+                        color = if (agent.pinned) StatusColors.Working else palette.mutedFg,
                         modifier = Modifier.clickable(onClick = onPin),
                     )
                     Text(
                         text = "Note",
-                        fontSize = 10.sp,
-                        color = MaterialTheme.colorScheme.primary,
+                        fontSize = 10.5.sp,
+                        color = palette.accent,
                         modifier = Modifier.clickable(onClick = onEditGoal),
                     )
                     if (onDeleteIdle != null) {
-                        Text(
-                            text = "×",
-                            fontSize = 12.sp,
-                            color = StatusColors.Blocked,
-                            modifier = Modifier.clickable(onClick = onDeleteIdle),
+                        Icon(
+                            HcIcons.Close, "Close",
+                            tint = StatusColors.Blocked,
+                            modifier = Modifier.size(13.dp).clickable(onClick = onDeleteIdle),
                         )
                     }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun DrawerActionChip(
+    icon: ImageVector,
+    label: String,
+    active: Boolean,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit,
+) {
+    val palette = LocalHcPalette.current
+    Surface(
+        onClick = onClick,
+        shape = RoundedCornerShape(8.dp),
+        color = if (active) palette.accent.copy(alpha = 0.2f) else palette.surface,
+        border = BorderStroke(0.75.dp, if (active) palette.accent else palette.border),
+        modifier = modifier,
+    ) {
+        Column(
+            modifier = Modifier.padding(vertical = 6.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            Icon(icon, label, tint = if (active) palette.accent else palette.mutedFg, modifier = Modifier.size(13.dp))
+            Text(label, fontSize = 9.5.sp, color = if (active) palette.accent else palette.mutedFg, maxLines = 1)
         }
     }
 }
@@ -555,72 +608,60 @@ private fun SegmentButton(
     modifier: Modifier = Modifier,
     onClick: () -> Unit,
 ) {
+    val palette = LocalHcPalette.current
     Surface(
         onClick = onClick,
         shape = RoundedCornerShape(8.dp),
-        color = if (selected) MaterialTheme.colorScheme.primary.copy(alpha = 0.18f) else Color.Transparent,
+        color = if (selected) palette.accent.copy(alpha = 0.18f) else Color.Transparent,
         modifier = modifier,
     ) {
         Box(modifier = Modifier.padding(vertical = 7.dp), contentAlignment = Alignment.Center) {
             Text(
                 text = label,
                 fontSize = 12.sp,
-                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                color = if (selected) palette.accent else palette.mutedFg,
             )
         }
     }
 }
 
 @Composable
-private fun DrawerNavItem(
-    label: String,
-    selected: Boolean,
-    badgeColor: Color? = null,
-    onClick: () -> Unit,
-) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(7.dp))
-            .background(if (selected) MaterialTheme.colorScheme.primary.copy(alpha = 0.16f) else Color.Transparent)
-            .clickable(onClick = onClick)
-            .padding(horizontal = 10.dp, vertical = 8.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.SpaceBetween,
-    ) {
-        Text(
-            text = label,
-            fontSize = 13.sp,
-            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-            color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
-        )
-        if (badgeColor != null) {
-            Box(modifier = Modifier.size(8.dp).clip(CircleShape).background(badgeColor))
-        }
-    }
-}
-
-@Composable
 private fun DrawerMiniNav(
+    icon: ImageVector,
     label: String,
     selected: Boolean,
     modifier: Modifier = Modifier,
+    badgeColor: Color? = null,
     onClick: () -> Unit,
 ) {
+    val palette = LocalHcPalette.current
     Surface(
         onClick = onClick,
-        shape = RoundedCornerShape(7.dp),
-        color = if (selected) MaterialTheme.colorScheme.primary.copy(alpha = 0.18f) else MaterialTheme.colorScheme.surface,
+        shape = RoundedCornerShape(9.dp),
+        color = if (selected) palette.accent.copy(alpha = 0.18f) else palette.surface,
+        border = BorderStroke(0.75.dp, if (selected) palette.accent.copy(alpha = 0.45f) else palette.border),
         modifier = modifier,
     ) {
-        Box(modifier = Modifier.padding(vertical = 7.dp), contentAlignment = Alignment.Center) {
+        Row(
+            modifier = Modifier.padding(vertical = 8.dp, horizontal = 6.dp),
+            horizontalArrangement = Arrangement.Center,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = label,
+                tint = badgeColor ?: if (selected) palette.accent else palette.mutedFg,
+                modifier = Modifier.size(13.dp),
+            )
+            Spacer(Modifier.width(4.dp))
             Text(
                 text = label,
-                fontSize = 11.sp,
-                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                fontSize = 10.5.sp,
+                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                color = if (selected) palette.accent else palette.fg,
                 maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
             )
         }
     }

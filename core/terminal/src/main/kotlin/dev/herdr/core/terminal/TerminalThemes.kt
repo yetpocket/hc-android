@@ -3,8 +3,9 @@ package dev.herdr.core.terminal
 import kotlinx.serialization.Serializable
 
 /**
- * Curated terminal themes for Herdr Android (Herdr Dark, Herdr Paper Light,
- * Catppuccin, Tokyo Night, Dracula, Gruvbox, Nord, Solarized, and Rosé Pine Dawn).
+ * Curated global themes for Herdr Android driving both the terminal palette and
+ * surrounding app chrome (Herdr Dark, Herdr Light, Dracula, Nord, Solarized,
+ * Gruvbox, Catppuccin, Tokyo Night, GitHub Light, and Rosé Pine Dawn).
  */
 @Serializable
 data class TerminalTheme(
@@ -19,6 +20,21 @@ data class TerminalTheme(
     val accent: Long,
     val ansi: List<Long>, // 16 ANSI colors (0..15)
 ) {
+    /**
+     * Recessed outer app background sitting one subtle elevation step away from
+     * [background] so the terminal viewport reads as a distinct elevated surface.
+     */
+    fun chromeBackground(): Long {
+        val r = ((background ushr 16) and 0xFF).toInt()
+        val g = ((background ushr 8) and 0xFF).toInt()
+        val b = (background and 0xFF).toInt()
+        val delta = if (isLight) -11 else -9
+        val nr = (r + delta).coerceIn(0, 255)
+        val ng = (g + delta).coerceIn(0, 255)
+        val nb = (b + delta).coerceIn(0, 255)
+        return 0xFF000000L or ((nr.toLong() shl 16) or (ng.toLong() shl 8) or nb.toLong())
+    }
+
     fun resolveColor(encoded: Int, isForeground: Boolean): Long {
         if (encoded == COLOR_DEFAULT) return if (isForeground) foreground else background
         val tag = (encoded ushr 24) and 0xFF
@@ -34,15 +50,20 @@ data class TerminalTheme(
         if (idx < 16) return ansi[idx]
         if (idx < 232) {
             val c = idx - 16
-            val r = (c / 36)
-            val g = (c / 6) % 6
-            val b = c % 6
+            var r = (c / 36)
+            var g = (c / 6) % 6
+            var b = c % 6
+            // Invert light-theme 256-color brightness ramp so htop/btop/Neovim stay legible
+            if (isLight && r == g && g == b) {
+                r = 5 - r; g = 5 - g; b = 5 - b
+            }
             val rv = if (r == 0) 0 else 55 + r * 40
             val gv = if (g == 0) 0 else 55 + g * 40
             val bv = if (b == 0) 0 else 55 + b * 40
             return 0xFF000000L or ((rv.toLong() shl 16) or (gv.toLong() shl 8) or bv.toLong())
         }
-        val gray = 8 + (idx - 232) * 10
+        val grayIdx = if (isLight) 23 - (idx - 232) else (idx - 232)
+        val gray = 8 + grayIdx * 10
         return 0xFF000000L or ((gray.toLong() shl 16) or (gray.toLong() shl 8) or gray.toLong())
     }
 
@@ -238,6 +259,24 @@ object TerminalThemes {
         ),
     )
 
+    val GitHubLight = TerminalTheme(
+        id = "github-light",
+        name = "GitHub Light",
+        isLight = true,
+        background = 0xFFFFFFFF,
+        foreground = 0xFF24292F,
+        cursor = 0xFF0969DA,
+        selection = 0x440969DA,
+        surface = 0xFFF6F8FA,
+        accent = 0xFF0969DA,
+        ansi = listOf(
+            0xFF24292F, 0xFFCF222E, 0xFF1A7F37, 0xFF9A6700,
+            0xFF0969DA, 0xFF8250DF, 0xFF1B7C83, 0xFF6E7781,
+            0xFF57606A, 0xFFA40E26, 0xFF116329, 0xFF633C01,
+            0xFF218BFF, 0xFFA475F9, 0xFF3192AA, 0xFF8C959F,
+        ),
+    )
+
     val RosePineDawn = TerminalTheme(
         id = "rose-pine-dawn",
         name = "Rosé Pine Dawn",
@@ -258,20 +297,20 @@ object TerminalThemes {
 
     val all: List<TerminalTheme> = listOf(
         HerdrDark,
-        HerdrPaperLight,
-        CatppuccinMocha,
-        CatppuccinLatte,
-        TokyoNight,
         Dracula,
-        GruvboxDark,
         Nord,
         SolarizedDark,
+        GruvboxDark,
+        CatppuccinMocha,
+        HerdrPaperLight,
         SolarizedLight,
+        CatppuccinLatte,
+        GitHubLight,
         RosePineDawn,
     )
 
     fun byId(id: String, customThemes: List<TerminalTheme> = emptyList()): TerminalTheme =
-        (all + customThemes).firstOrNull { it.id == id } ?: HerdrDark
+        (all + listOf(TokyoNight) + customThemes).firstOrNull { it.id == id } ?: HerdrDark
 
     fun parseThemeJson(rawJson: String): TerminalTheme? = runCatching {
         val json = kotlinx.serialization.json.Json { ignoreUnknownKeys = true }

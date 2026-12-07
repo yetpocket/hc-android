@@ -11,9 +11,10 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
-import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Icon
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
@@ -52,13 +53,14 @@ fun RuneDrawOverlay(
     onSaveCustomRune: (GestureRune) -> Unit,
     onDismiss: () -> Unit,
 ) {
+    val palette = LocalHcPalette.current
     val points = remember { mutableStateListOf<StrokePoint>() }
     var recordMode by remember { mutableStateOf(false) }
     var newName by remember { mutableStateOf("") }
     var newSeq by remember { mutableStateOf("") }
     var statusText by remember { mutableStateOf("Draw a Rune: Z (Zoom) · S (Split) · C (^C) · L (Clear) · M (Mic) · V (Paste)") }
 
-    val strokeColor = MaterialTheme.colorScheme.primary
+    val strokeColor = palette.accent
 
     Box(
         modifier = Modifier
@@ -86,7 +88,7 @@ fun RuneDrawOverlay(
                                     onRecognized(match.rune)
                                     onDismiss()
                                 } else {
-                                    statusText = "No rune matched — try again or tap Record Rune"
+                                    statusText = "No rune matched — try again or tap + Record"
                                 }
                             } else {
                                 statusText = "Captured ${points.size} points — enter name & command below"
@@ -111,28 +113,30 @@ fun RuneDrawOverlay(
             }
         }
 
-        // Top HUD
         Surface(
-            shape = RoundedCornerShape(12.dp),
-            color = MaterialTheme.colorScheme.surface.copy(alpha = 0.94f),
-            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+            shape = RoundedCornerShape(14.dp),
+            color = palette.surface.copy(alpha = 0.95f),
+            border = BorderStroke(0.9.dp, palette.border),
             modifier = Modifier
                 .align(Alignment.TopCenter)
                 .fillMaxWidth()
                 .padding(14.dp),
         ) {
-            Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Column(modifier = Modifier.padding(13.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text(
-                        text = if (recordMode) "✦ Record Custom Gesture Rune" else "✦ Draw Gesture Rune",
-                        fontSize = 14.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = MaterialTheme.colorScheme.primary,
-                    )
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+                        Icon(HcIcons.Draw, null, tint = palette.accent, modifier = Modifier.size(16.dp))
+                        Text(
+                            text = if (recordMode) "Record Custom Rune" else "Draw Gesture Rune",
+                            fontSize = 14.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = palette.fg,
+                        )
+                    }
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         OutlinedButton(onClick = { recordMode = !recordMode; points.clear() }) {
                             Text(if (recordMode) "Recognize" else "+ Record", fontSize = 11.sp)
@@ -140,22 +144,21 @@ fun RuneDrawOverlay(
                         OutlinedButton(onClick = onDismiss) { Text("Close", fontSize = 11.sp) }
                     }
                 }
-                Text(statusText, fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text(statusText, fontSize = 11.5.sp, color = palette.mutedFg)
             }
         }
 
-        // Record form at bottom
         if (recordMode) {
             Surface(
-                shape = RoundedCornerShape(12.dp),
-                color = MaterialTheme.colorScheme.surface,
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                shape = RoundedCornerShape(14.dp),
+                color = palette.surface,
+                border = BorderStroke(0.9.dp, palette.border),
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
                     .fillMaxWidth()
                     .padding(14.dp),
             ) {
-                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Column(modifier = Modifier.padding(13.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedTextField(value = newName, onValueChange = { newName = it }, label = { Text("Rune Name (e.g. Deploy)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
                     OutlinedTextField(value = newSeq, onValueChange = { newSeq = it }, label = { Text("Terminal Command (\\r for Enter)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
                     Button(
@@ -173,6 +176,7 @@ fun RuneDrawOverlay(
                             )
                             onDismiss()
                         },
+                        shape = RoundedCornerShape(10.dp),
                         modifier = Modifier.fillMaxWidth(),
                     ) { Text("Save Gesture Rune") }
                 }

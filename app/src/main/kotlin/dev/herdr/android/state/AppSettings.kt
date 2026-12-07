@@ -30,14 +30,93 @@ enum class CursorStyle(val label: String) {
     UNDERLINE("Underline"),
 }
 
+@Serializable
+enum class HomeMode(val label: String) {
+    TERMINAL_FOCUSED("Terminal"),
+    AGENT_FOCUSED("Agents"),
+}
+
+@Serializable
+enum class ArrowControlStyle(val label: String) {
+    DPAD("D-Pad"),
+    JOYSTICK("Joystick"),
+}
+
+@Serializable
+enum class DictationMode(val label: String) {
+    CHAT("Chat"),
+    COMMAND("Command"),
+}
+
+object ToolbarActionIds {
+    const val CTRL = "ctrl"
+    const val ESC = "esc"
+    const val TAB = "tab"
+    const val SHIFT_TAB = "shift_tab"
+    const val DPAD = "dpad"
+    const val SIDEBAR = "sidebar"
+    const val PASTE = "paste"
+    const val HISTORY = "history"
+    const val SHORTCUTS = "shortcuts"
+    const val MOUSE = "mouse"
+    const val RCLICK = "rclick"
+    const val ENTER = "enter"
+    const val DRAW_RUNE = "draw_rune"
+    const val COPY = "copy"
+    const val SHOT = "shot"
+    const val DIFF = "diff"
+    const val PREVIEW = "preview"
+    const val ZEN = "zen"
+    const val CLOSE = "close"
+
+    val defaultToolbar: List<String> = listOf(
+        CTRL, ESC, TAB, DPAD, SIDEBAR, PASTE, HISTORY, SHORTCUTS, MOUSE, RCLICK, ZEN,
+    )
+
+    val allToolbarOptions: List<Pair<String, String>> = listOf(
+        CTRL to "Ctrl",
+        ESC to "Esc",
+        TAB to "Tab",
+        SHIFT_TAB to "⇧Tab",
+        DPAD to "D-Pad / Stick",
+        SIDEBAR to "Sidebar",
+        PASTE to "Paste",
+        HISTORY to "History",
+        SHORTCUTS to "Shortcuts",
+        MOUSE to "Touch Mouse",
+        RCLICK to "R-Click",
+        ENTER to "Enter",
+        DRAW_RUNE to "Draw Rune",
+        DIFF to "Diff",
+        PREVIEW to "Preview",
+        COPY to "Copy",
+        SHOT to "Shot",
+        ZEN to "Zen Mode",
+        CLOSE to "Minimize",
+    )
+
+    val defaultZenRing: List<String> = listOf(
+        CTRL, ESC, TAB, DPAD, SIDEBAR, HISTORY, DIFF, PREVIEW, CLOSE,
+    )
+}
+
 data class AppSettings(
     val themeId: String = TerminalThemes.HerdrDark.id,
+    val followSystemTheme: Boolean = false,
     val customThemes: List<TerminalTheme> = emptyList(),
     val fontSizeSp: Float = 13.5f,
     val lineHeightScale: Float = 1.18f,
     val enableLigatures: Boolean = true,
     val customFontPath: String = "",
     val cursorStyle: CursorStyle = CursorStyle.BLOCK,
+    val homeMode: HomeMode = HomeMode.TERMINAL_FOCUSED,
+    val homeSessionsAsList: Boolean = false,
+    val homeCombineSessions: Boolean = false,
+    val arrowControlStyle: ArrowControlStyle = ArrowControlStyle.DPAD,
+    val toolbarGlassEffect: Boolean = true,
+    val toolbarItems: List<String> = ToolbarActionIds.defaultToolbar,
+    val zenRingItems: List<String> = ToolbarActionIds.defaultZenRing,
+    val dictationMode: DictationMode = DictationMode.CHAT,
     val zenModeEnabled: Boolean = false,
     val swipePaneGestures: Boolean = true,
     val pinchZoomFont: Boolean = true,
@@ -62,12 +141,21 @@ class AppSettingsRepository(private val context: Context) {
 
     private object Keys {
         val THEME_ID = stringPreferencesKey("theme_id")
+        val FOLLOW_SYSTEM_THEME = booleanPreferencesKey("follow_system_theme")
         val CUSTOM_THEMES = stringPreferencesKey("custom_themes_json")
         val FONT_SIZE = floatPreferencesKey("font_size_sp")
         val LINE_HEIGHT = floatPreferencesKey("line_height_scale")
         val LIGATURES = booleanPreferencesKey("enable_ligatures")
         val CUSTOM_FONT = stringPreferencesKey("custom_font_path")
         val CURSOR_STYLE = stringPreferencesKey("cursor_style")
+        val HOME_MODE = stringPreferencesKey("home_mode")
+        val HOME_SESSIONS_LIST = booleanPreferencesKey("home_sessions_list")
+        val HOME_COMBINE_SESSIONS = booleanPreferencesKey("home_combine_sessions")
+        val ARROW_STYLE = stringPreferencesKey("arrow_control_style")
+        val TOOLBAR_GLASS = booleanPreferencesKey("toolbar_glass")
+        val TOOLBAR_ITEMS = stringPreferencesKey("toolbar_items_json")
+        val ZEN_RING_ITEMS = stringPreferencesKey("zen_ring_items_json")
+        val DICTATION_MODE = stringPreferencesKey("dictation_mode")
         val ZEN_MODE = booleanPreferencesKey("zen_mode")
         val SWIPE_GESTURES = booleanPreferencesKey("swipe_gestures")
         val PINCH_ZOOM = booleanPreferencesKey("pinch_zoom")
@@ -103,9 +191,16 @@ class AppSettingsRepository(private val context: Context) {
         val transcriptions = prefs[Keys.TRANSCRIPTIONS_JSON]?.let {
             runCatching { json.decodeFromString<List<TranscriptionRecord>>(it) }.getOrNull()
         } ?: emptyList()
+        val toolbarItems = prefs[Keys.TOOLBAR_ITEMS]?.let {
+            runCatching { json.decodeFromString<List<String>>(it) }.getOrNull()?.takeIf { l -> l.isNotEmpty() }
+        } ?: ToolbarActionIds.defaultToolbar
+        val zenRingItems = prefs[Keys.ZEN_RING_ITEMS]?.let {
+            runCatching { json.decodeFromString<List<String>>(it) }.getOrNull()?.takeIf { l -> l.isNotEmpty() }
+        } ?: ToolbarActionIds.defaultZenRing
 
         return AppSettings(
             themeId = prefs[Keys.THEME_ID] ?: TerminalThemes.HerdrDark.id,
+            followSystemTheme = prefs[Keys.FOLLOW_SYSTEM_THEME] ?: false,
             customThemes = customThemes,
             fontSizeSp = (prefs[Keys.FONT_SIZE] ?: 13.5f).coerceIn(7f, 24f),
             lineHeightScale = (prefs[Keys.LINE_HEIGHT] ?: 1.18f).coerceIn(0.9f, 1.6f),
@@ -114,6 +209,20 @@ class AppSettingsRepository(private val context: Context) {
             cursorStyle = prefs[Keys.CURSOR_STYLE]?.let {
                 runCatching { CursorStyle.valueOf(it) }.getOrNull()
             } ?: CursorStyle.BLOCK,
+            homeMode = prefs[Keys.HOME_MODE]?.let {
+                runCatching { HomeMode.valueOf(it) }.getOrNull()
+            } ?: HomeMode.TERMINAL_FOCUSED,
+            homeSessionsAsList = prefs[Keys.HOME_SESSIONS_LIST] ?: false,
+            homeCombineSessions = prefs[Keys.HOME_COMBINE_SESSIONS] ?: false,
+            arrowControlStyle = prefs[Keys.ARROW_STYLE]?.let {
+                runCatching { ArrowControlStyle.valueOf(it) }.getOrNull()
+            } ?: ArrowControlStyle.DPAD,
+            toolbarGlassEffect = prefs[Keys.TOOLBAR_GLASS] ?: true,
+            toolbarItems = toolbarItems,
+            zenRingItems = zenRingItems,
+            dictationMode = prefs[Keys.DICTATION_MODE]?.let {
+                runCatching { DictationMode.valueOf(it) }.getOrNull()
+            } ?: DictationMode.CHAT,
             zenModeEnabled = prefs[Keys.ZEN_MODE] ?: false,
             swipePaneGestures = prefs[Keys.SWIPE_GESTURES] ?: true,
             pinchZoomFont = prefs[Keys.PINCH_ZOOM] ?: true,
@@ -140,12 +249,21 @@ class AppSettingsRepository(private val context: Context) {
         context.hcSettingsDataStore.edit { prefs ->
             val next = transform(decode(prefs))
             prefs[Keys.THEME_ID] = next.themeId
+            prefs[Keys.FOLLOW_SYSTEM_THEME] = next.followSystemTheme
             prefs[Keys.CUSTOM_THEMES] = json.encodeToString(next.customThemes)
             prefs[Keys.FONT_SIZE] = next.fontSizeSp.coerceIn(7f, 24f)
             prefs[Keys.LINE_HEIGHT] = next.lineHeightScale.coerceIn(0.9f, 1.6f)
             prefs[Keys.LIGATURES] = next.enableLigatures
             prefs[Keys.CUSTOM_FONT] = next.customFontPath
             prefs[Keys.CURSOR_STYLE] = next.cursorStyle.name
+            prefs[Keys.HOME_MODE] = next.homeMode.name
+            prefs[Keys.HOME_SESSIONS_LIST] = next.homeSessionsAsList
+            prefs[Keys.HOME_COMBINE_SESSIONS] = next.homeCombineSessions
+            prefs[Keys.ARROW_STYLE] = next.arrowControlStyle.name
+            prefs[Keys.TOOLBAR_GLASS] = next.toolbarGlassEffect
+            prefs[Keys.TOOLBAR_ITEMS] = json.encodeToString(next.toolbarItems)
+            prefs[Keys.ZEN_RING_ITEMS] = json.encodeToString(next.zenRingItems)
+            prefs[Keys.DICTATION_MODE] = next.dictationMode.name
             prefs[Keys.ZEN_MODE] = next.zenModeEnabled
             prefs[Keys.SWIPE_GESTURES] = next.swipePaneGestures
             prefs[Keys.PINCH_ZOOM] = next.pinchZoomFont

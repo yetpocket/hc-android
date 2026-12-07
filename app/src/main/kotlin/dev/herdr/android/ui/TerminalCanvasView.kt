@@ -10,13 +10,13 @@ import android.graphics.RectF
 import android.graphics.Typeface
 import android.net.Uri
 import android.text.InputType
-import java.io.File
 import android.view.KeyEvent
+import android.view.View
 import android.view.inputmethod.BaseInputConnection
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
 import android.view.inputmethod.InputMethodManager
-import android.view.View
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectDragGestures
@@ -26,6 +26,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -47,6 +48,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -59,15 +61,18 @@ import dev.herdr.core.terminal.MouseButton
 import dev.herdr.core.terminal.SpecialKey
 import dev.herdr.core.terminal.TerminalTheme
 import dev.herdr.core.terminal.VtEmulator
+import kotlinx.coroutines.delay
+import java.io.File
 import kotlin.math.abs
 import kotlin.math.floor
 
 /**
  * Native Compose Canvas terminal renderer + Android IME / hardware keyboard InputConnection bridge.
  *
- * Supports box drawing, block elements, OSC 8 links, Observe vs Take Control,
- * bundled JetBrains Mono Nerd Font, pinch-to-zoom font size, Zen swipe gestures,
- * one-shot Arm Right-Click, word selection, and smooth scrollback dragging.
+ * Supports box drawing, block elements, Kitty/Sixel inline images, OSC 8 links,
+ * bundled JetBrains Mono Nerd Font + custom .ttf, pinch-to-zoom font HUD,
+ * 1-finger tab swipe, 2-finger pane/space swipe, Touch Mouse & one-shot R-Click,
+ * double-tap Zen Ring trigger, word selection, and smooth scrollback dragging.
  */
 @Composable
 fun TerminalCanvasView(
@@ -81,15 +86,21 @@ fun TerminalCanvasView(
     cursorStyle: CursorStyle,
     ctrlArmed: Boolean,
     altArmed: Boolean,
+    touchMouseEnabled: Boolean = false,
     rightClickArmed: Boolean,
+    zenModeEnabled: Boolean = false,
     pinchZoomEnabled: Boolean,
     swipeTabEnabled: Boolean,
+    keyboardToggleSignal: Int = 0,
     onConsumeModifiers: () -> Unit,
     onConsumeRightClick: () -> Unit,
     onSendBytes: (ByteArray) -> Unit,
     onGridResized: (cols: Int, rows: Int) -> Unit,
     onFontSizeChanged: (Float) -> Unit,
     onSwipeTab: (delta: Int) -> Unit,
+    onSwipePane: (delta: Int) -> Unit = {},
+    onSwipeSpace: (delta: Int) -> Unit = {},
+    onOpenZenRing: () -> Unit = {},
     onWordSelected: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -135,12 +146,25 @@ fun TerminalCanvasView(
     var scrollOffset by remember { mutableIntStateOf(0) }
     var scrollAccumPx by remember { mutableFloatStateOf(0f) }
     var inputViewRef by remember { mutableStateOf<TerminalImeHostView?>(null) }
+    var showZoomHud by remember { mutableStateOf(false) }
+
+    LaunchedEffect(keyboardToggleSignal) {
+        if (keyboardToggleSignal > 0) {
+            inputViewRef?.toggleSoftKeyboard()
+        }
+    }
+
+    LaunchedEffect(showZoomHud, fontSizeSp) {
+        if (showZoomHud) {
+            delay(1100L)
+            showZoomHud = false
+        }
+    }
 
     val snapshot = remember(emulator, revision, scrollOffset) {
         emulator.snapshot(scrollOffset)
     }
 
-    // Recompute cols x rows whenever container size or font metrics change
     LaunchedEffect(viewportSize, cellWidth, cellHeight) {
         if (viewportSize.width > 0 && viewportSize.height > 0) {
             val cols = floor(viewportSize.width / cellWidth).toInt().coerceIn(20, 240)
@@ -155,9 +179,9 @@ fun TerminalCanvasView(
         modifier = modifier
             .fillMaxSize()
             .background(Color(theme.background))
+            .padding(horizontal = 6.dp, vertical = 4.dp)
             .onSizeChanged { viewportSize = it }
     ) {
-        // Hidden focusable View providing full Android IME (Pinyin/CJK/Gboard) + hardware keyboard support
         AndroidView(
             factory = { ctx ->
                 TerminalImeHostView(ctx).also { host ->
@@ -188,7 +212,7 @@ fun TerminalCanvasView(
         Canvas(
             modifier = Modifier
                 .fillMaxSize()
-                .pointerInput(cellWidth, cellHeight, rightClickArmed, snapshot.mouseTracking, scrollOffset) {
+                .pointerInput(cellWidth, cellHeight, rightClickArmed, touchMouseEnabled, zenModeEnabled, snapshot.mouseTracking, scrollOffset) {
                     detectTapGestures(
                         onTap = { pos ->
                             val col = (pos.x / cellWidth).toInt().coerceIn(0, snapshot.cols - 1)
@@ -206,11 +230,18 @@ fun TerminalCanvasView(
                                 }
                                 return@detectTapGestures
                             }
-                            if (snapshot.mouseTracking) {
+                            if (snapshot.mouseTracking || touchMouseEnabled) {
                                 onSendBytes(KeyEncoder.encodeSgrMouse(MouseButton.LEFT, col, row, true))
                                 onSendBytes(KeyEncoder.encodeSgrMouse(MouseButton.LEFT, col, row, false))
                             }
                             inputViewRef?.requestFocusAndShowKeyboard()
+                        },
+                        onDoubleTap = {
+                            if (zenModeEnabled) {
+                                onOpenZenRing()
+                            } else {
+                                inputViewRef?.requestFocusAndShowKeyboard()
+                            }
                         },
                         onLongPress = { pos ->
                             val col = (pos.x / cellWidth).toInt().coerceIn(0, snapshot.cols - 1)
@@ -221,15 +252,31 @@ fun TerminalCanvasView(
                         },
                     )
                 }
-                .pointerInput(pinchZoomEnabled, fontSizeSp) {
-                    if (!pinchZoomEnabled) return@pointerInput
-                    detectTransformGestures { _, _, zoom, _ ->
-                        if (abs(zoom - 1f) > 0.04f) {
+                .pointerInput(pinchZoomEnabled, swipeTabEnabled, fontSizeSp) {
+                    var panAccumX = 0f
+                    var panAccumY = 0f
+                    detectTransformGestures { _, pan, zoom, _ ->
+                        if (pinchZoomEnabled && abs(zoom - 1f) > 0.04f) {
+                            showZoomHud = true
                             onFontSizeChanged((fontSizeSp * zoom).coerceIn(8f, 24f))
+                            panAccumX = 0f
+                            panAccumY = 0f
+                        } else if (swipeTabEnabled) {
+                            panAccumX += pan.x
+                            panAccumY += pan.y
+                            if (abs(panAccumX) > 130f && abs(panAccumX) > abs(panAccumY) * 1.6f) {
+                                onSwipePane(if (panAccumX > 0) -1 else 1)
+                                panAccumX = 0f
+                                panAccumY = 0f
+                            } else if (abs(panAccumY) > 130f && abs(panAccumY) > abs(panAccumX) * 1.6f) {
+                                onSwipeSpace(if (panAccumY > 0) -1 else 1)
+                                panAccumX = 0f
+                                panAccumY = 0f
+                            }
                         }
                     }
                 }
-                .pointerInput(cellHeight, swipeTabEnabled, snapshot.mouseTracking, snapshot.scrollbackCount) {
+                .pointerInput(cellHeight, swipeTabEnabled, touchMouseEnabled, snapshot.mouseTracking, snapshot.scrollbackCount) {
                     var totalDx = 0f
                     var totalDy = 0f
                     detectDragGestures(
@@ -248,7 +295,7 @@ fun TerminalCanvasView(
                                 val lines = (scrollAccumPx / cellHeight).toInt()
                                 if (lines != 0) {
                                     scrollAccumPx -= lines * cellHeight
-                                    if (snapshot.mouseTracking && snapshot.isAltScreen) {
+                                    if ((snapshot.mouseTracking || touchMouseEnabled) && snapshot.isAltScreen) {
                                         val btn = if (lines > 0) MouseButton.WHEEL_UP else MouseButton.WHEEL_DOWN
                                         repeat(abs(lines).coerceAtMost(5)) {
                                             onSendBytes(KeyEncoder.encodeSgrMouse(btn, snapshot.cols / 2, snapshot.rows / 2, true))
@@ -276,35 +323,69 @@ fun TerminalCanvasView(
         }
 
         if (scrollOffset > 0) {
-            Box(
-                modifier = Modifier
-                    .align(Alignment.TopEnd)
-                    .padding(8.dp)
-                    .background(Color(theme.surface).copy(alpha = 0.9f), RoundedCornerShape(8.dp))
-                    .pointerInput(Unit) { detectTapGestures { scrollOffset = 0 } }
-                    .padding(horizontal = 10.dp, vertical = 4.dp)
+            Surface(
+                onClick = { scrollOffset = 0 },
+                shape = RoundedCornerShape(10.dp),
+                color = Color(theme.surface).copy(alpha = 0.94f),
+                border = BorderStroke(0.8.dp, Color(theme.accent).copy(alpha = 0.45f)),
+                modifier = Modifier.align(Alignment.TopEnd).padding(10.dp),
             ) {
                 Text(
-                    text = "↑ $scrollOffset lines · Tap for live",
+                    text = "↑ $scrollOffset · Live",
                     color = Color(theme.accent),
                     fontSize = 11.sp,
                     fontFamily = JetBrainsMonoFamily,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                )
+            }
+        }
+
+        if (showZoomHud) {
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = Color(theme.surface).copy(alpha = 0.95f),
+                border = BorderStroke(0.8.dp, Color(theme.accent).copy(alpha = 0.5f)),
+                modifier = Modifier.align(Alignment.Center),
+            ) {
+                Text(
+                    text = "${String.format("%.1f", fontSizeSp)} sp",
+                    color = Color(theme.accent),
+                    fontSize = 14.sp,
+                    fontFamily = JetBrainsMonoFamily,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp),
                 )
             }
         }
 
         if (rightClickArmed) {
-            Box(
-                modifier = Modifier
-                    .align(Alignment.TopCenter)
-                    .padding(top = 8.dp)
-                    .background(Color(theme.accent), RoundedCornerShape(12.dp))
-                    .padding(horizontal = 12.dp, vertical = 4.dp)
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = Color(theme.accent),
+                modifier = Modifier.align(Alignment.TopCenter).padding(top = 8.dp),
             ) {
                 Text(
                     text = "Right-click armed · Tap terminal",
                     color = Color(theme.background),
                     fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp),
+                )
+            }
+        } else if (touchMouseEnabled) {
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = Color(theme.surface).copy(alpha = 0.9f),
+                border = BorderStroke(0.8.dp, Color(theme.accent).copy(alpha = 0.45f)),
+                modifier = Modifier.align(Alignment.TopCenter).padding(top = 8.dp),
+            ) {
+                Text(
+                    text = "Touch Mouse Active",
+                    color = Color(theme.accent),
+                    fontSize = 10.5.sp,
+                    fontFamily = JetBrainsMonoFamily,
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
                 )
             }
         }
@@ -359,7 +440,6 @@ private fun DrawScope.drawTerminalGrid(
                 val alpha = if ((cell.style and VtEmulator.STYLE_DIM) != 0) 0.55f else 1f
                 val fgColor = Color(fgArgb).copy(alpha = alpha)
 
-                // Custom crisp block element rendering for powerline/progress bars
                 if (cp in 0x2580..0x259F && drawBlockGlyph(cp, x, yTop, cellWidth, cellHeight, fgColor)) {
                     continue
                 }
@@ -375,7 +455,6 @@ private fun DrawScope.drawTerminalGrid(
         }
     }
 
-    // Draw inline Kitty Graphics Protocol & Sixel images
     if (snapshot.images.isNotEmpty()) {
         for (img in snapshot.images) {
             val bmp: Bitmap? = when {
@@ -398,7 +477,6 @@ private fun DrawScope.drawTerminalGrid(
         }
     }
 
-    // Draw cursor
     if (snapshot.cursorVisible && snapshot.cursorRow in 0 until snapshot.rows && snapshot.cursorCol in 0 until snapshot.cols) {
         val cx = snapshot.cursorCol * cellWidth
         val cy = snapshot.cursorRow * cellHeight
@@ -420,25 +498,22 @@ private fun DrawScope.drawBlockGlyph(
     color: Color,
 ): Boolean {
     return when (cp) {
-        0x2588 -> { drawRect(color, Offset(x, y), Size(w, h)); true } // Full block
-        0x2584 -> { drawRect(color, Offset(x, y + h / 2f), Size(w, h / 2f)); true } // Lower half
-        0x2580 -> { drawRect(color, Offset(x, y), Size(w, h / 2f)); true } // Upper half
-        0x258C -> { drawRect(color, Offset(x, y), Size(w / 2f, h)); true } // Left half
-        0x2590 -> { drawRect(color, Offset(x + w / 2f, y), Size(w / 2f, h)); true } // Right half
-        0x2591 -> { drawRect(color.copy(alpha = color.alpha * 0.25f), Offset(x, y), Size(w, h)); true } // Light shade
-        0x2592 -> { drawRect(color.copy(alpha = color.alpha * 0.50f), Offset(x, y), Size(w, h)); true } // Medium shade
-        0x2593 -> { drawRect(color.copy(alpha = color.alpha * 0.75f), Offset(x, y), Size(w, h)); true } // Dark shade
+        0x2588 -> { drawRect(color, Offset(x, y), Size(w, h)); true }
+        0x2584 -> { drawRect(color, Offset(x, y + h / 2f), Size(w, h / 2f)); true }
+        0x2580 -> { drawRect(color, Offset(x, y), Size(w, h / 2f)); true }
+        0x258C -> { drawRect(color, Offset(x, y), Size(w / 2f, h)); true }
+        0x2590 -> { drawRect(color, Offset(x + w / 2f, y), Size(w / 2f, h)); true }
+        0x2591 -> { drawRect(color.copy(alpha = color.alpha * 0.25f), Offset(x, y), Size(w, h)); true }
+        0x2592 -> { drawRect(color.copy(alpha = color.alpha * 0.50f), Offset(x, y), Size(w, h)); true }
+        0x2593 -> { drawRect(color.copy(alpha = color.alpha * 0.75f), Offset(x, y), Size(w, h)); true }
         else -> false
     }
 }
 
-/**
- * Lightweight Android View hosting an [InputConnection] so soft keyboards (Gboard, Chinese IME,
- * SwiftKey) and Bluetooth hardware keyboards commit text and special keys directly to the terminal.
- */
 class TerminalImeHostView(context: Context) : View(context) {
     var onTextCommitted: ((String) -> Unit)? = null
     var onSpecialKey: ((SpecialKey, Boolean) -> Unit)? = null
+    private var imeVisible = false
 
     init {
         isFocusable = true
@@ -449,6 +524,17 @@ class TerminalImeHostView(context: Context) : View(context) {
         requestFocus()
         val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
         imm?.showSoftInput(this, InputMethodManager.SHOW_IMPLICIT)
+        imeVisible = true
+    }
+
+    fun toggleSoftKeyboard() {
+        val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager ?: return
+        if (imeVisible) {
+            imm.hideSoftInputFromWindow(windowToken, 0)
+            imeVisible = false
+        } else {
+            requestFocusAndShowKeyboard()
+        }
     }
 
     override fun onCheckIsTextEditor(): Boolean = true
@@ -460,9 +546,7 @@ class TerminalImeHostView(context: Context) : View(context) {
         outAttrs.imeOptions = EditorInfo.IME_FLAG_NO_FULLSCREEN or EditorInfo.IME_ACTION_NONE
         return object : BaseInputConnection(this, false) {
             override fun commitText(text: CharSequence?, newCursorPosition: Int): Boolean {
-                if (!text.isNullOrEmpty()) {
-                    onTextCommitted?.invoke(text.toString())
-                }
+                if (!text.isNullOrEmpty()) onTextCommitted?.invoke(text.toString())
                 return true
             }
 
@@ -474,9 +558,7 @@ class TerminalImeHostView(context: Context) : View(context) {
             }
 
             override fun sendKeyEvent(event: KeyEvent): Boolean {
-                if (event.action == KeyEvent.ACTION_DOWN) {
-                    return handleKeyDown(event)
-                }
+                if (event.action == KeyEvent.ACTION_DOWN) return handleKeyDown(event)
                 return super.sendKeyEvent(event)
             }
         }

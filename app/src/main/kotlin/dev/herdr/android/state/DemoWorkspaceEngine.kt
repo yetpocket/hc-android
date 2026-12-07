@@ -9,11 +9,24 @@ import dev.herdr.core.herdr.HerdrWorkspace
 import dev.herdr.core.herdr.MachineInfo
 import dev.herdr.core.herdr.PermissionMode
 import dev.herdr.core.herdr.SpaceState
+import dev.herdr.core.herdr.SubagentActivity
 import dev.herdr.core.herdr.TabState
 import dev.herdr.core.herdr.TerminalRecord
 import dev.herdr.core.herdr.ToolStep
 import dev.herdr.core.terminal.VtEmulator
 import dev.herdr.core.transport.RemoteFileEntry
+
+data class AgentUsageQuota(
+    val id: String,
+    val provider: String,
+    val planLabel: String,
+    val sessionUsedPercent: Int,
+    val sessionResetLabel: String,
+    val weeklyUsedPercent: Int,
+    val weeklyResetLabel: String,
+    val activeSessions: Int,
+    val tokenSummary: String,
+)
 
 /**
  * Interactive local Herdr demo workspace so users can immediately explore every
@@ -31,6 +44,8 @@ object DemoWorkspaceEngine {
         val sampleDiff: String,
         val sampleFiles: Map<String, List<RemoteFileEntry>>,
         val sampleFileContents: Map<String, String>,
+        val sampleUsages: List<AgentUsageQuota> = emptyList(),
+        val sampleHistory: List<String> = emptyList(),
     )
 
     fun createSeed(nowMs: Long = System.currentTimeMillis()): DemoSeed {
@@ -184,9 +199,9 @@ object DemoWorkspaceEngine {
                         "\u001B[38;2;158;206;106m│\u001B[0m \u001B[1mGoal:\u001B[0m Ship Herdr Android framed protocol & terminal  \u001B[38;2;158;206;106m│\u001B[0m\r\n" +
                         "\u001B[1;38;2;122;162;247m╰───────────────────────────────────────────────────────╯\u001B[0m\r\n\r\n" +
                         "\u001B[36m❯\u001B[0m Build hc-android aligned with herdr-app & rich mobile terminal UX\r\n\r\n" +
-                        "\u001B[32m⏺\u001B[0m Read(core/herdr/HerdrProtocol.kt)\r\n" +
-                        "\u001B[32m⏺\u001B[0m Edit(core/terminal/VtEmulator.kt)\r\n" +
-                        "\u001B[32m⏺\u001B[0m Write(core/transport/BonjourSshDiscovery.kt)\r\n\r\n" +
+                        "\u001B[32m●\u001B[0m Read(core/herdr/HerdrProtocol.kt)\r\n" +
+                        "\u001B[32m●\u001B[0m Edit(core/terminal/VtEmulator.kt)\r\n" +
+                        "\u001B[32m●\u001B[0m Write(core/transport/BonjourSshDiscovery.kt)\r\n\r\n" +
                         "Implemented framed \u001B[1mherdr-core\u001B[0m JSON-RPC, VT220/TrueColor + OSC 7501,\r\n" +
                         "Bonjour _ssh._tcp. scan, SFTP upload, Git Diff, and Voice Dictation.\r\n" +
                         "Docs: \u001B]8;;https://herdr.dev\u0007\u001B[4;34mhttps://herdr.dev\u001B[0m\u001B]8;;\u0007\r\n\r\n" +
@@ -207,7 +222,7 @@ object DemoWorkspaceEngine {
             "t3" to VtEmulator(80, 28).apply {
                 feedText(
                     "\u001B[1;35m✦ Codex\u001B[0m · worktree \u001B[33mfeat/dictation\u001B[0m\r\n" +
-                        "⏺ Running unit tests for DictationEngine whole-word replacements...\r\n" +
+                        "● Running unit tests for DictationEngine whole-word replacements...\r\n" +
                         "  ✓ \"herder\" -> \"herdr\" (preserves \"herderd\")\r\n" +
                         "  ✓ \"t-mux\"  -> \"tmux\"\r\n" +
                         "  ◐ Verifying transcription history persistence...\r\n"
@@ -260,6 +275,10 @@ object DemoWorkspaceEngine {
                     commandOrDetail = "./scripts/build.sh check",
                     approvePayload = "y\r",
                     denyPayload = "n\r",
+                ),
+                subagents = listOf(
+                    SubagentActivity("sub-1", "worker · test-runner (t9)", status = "running", updatedAtMs = nowMs - 8_000L),
+                    SubagentActivity("sub-2", "bg · gradle daemon :app", status = "idle", updatedAtMs = nowMs - 30_000L),
                 ),
             ),
             "t3" to AgentChatSession(
@@ -327,6 +346,51 @@ object DemoWorkspaceEngine {
             "/srv/work/hc-android/docs/ARCHITECTURE.md" to "# hc-android Architecture\n\nNative Kotlin + Jetpack Compose Android client built for herdr-core and herdr-app.\n",
         )
 
+        val sampleUsages = listOf(
+            AgentUsageQuota(
+                id = "claude-code",
+                provider = "Claude Code",
+                planLabel = "Max 20x",
+                sessionUsedPercent = 42,
+                sessionResetLabel = "Resets in 2h 18m",
+                weeklyUsedPercent = 28,
+                weeklyResetLabel = "Resets Mon 09:00",
+                activeSessions = 2,
+                tokenSummary = "184k in · 41k out · 1.2M cache",
+            ),
+            AgentUsageQuota(
+                id = "codex",
+                provider = "Codex",
+                planLabel = "Pro",
+                sessionUsedPercent = 64,
+                sessionResetLabel = "Resets in 1h 45m",
+                weeklyUsedPercent = 51,
+                weeklyResetLabel = "Resets Wed 00:00",
+                activeSessions = 1,
+                tokenSummary = "92k in · 19k out · 410k cache",
+            ),
+            AgentUsageQuota(
+                id = "opencode",
+                provider = "OpenCode",
+                planLabel = "API",
+                sessionUsedPercent = 14,
+                sessionResetLabel = "Rolling 5h window",
+                weeklyUsedPercent = 11,
+                weeklyResetLabel = "$4.20 / $40.00 cap",
+                activeSessions = 0,
+                tokenSummary = "28k in · 7k out",
+            ),
+        )
+
+        val sampleHistory = listOf(
+            "./scripts/build.sh check",
+            "hc status",
+            "hc ls",
+            "git status -sb",
+            "git diff --stat",
+            "cargo test -p herdr-core",
+        )
+
         return DemoSeed(
             workspace = ws,
             emulators = emulators,
@@ -337,6 +401,8 @@ object DemoWorkspaceEngine {
                 "/srv/work/hc-android/core" to coreEntries,
             ),
             sampleFileContents = contents,
+            sampleUsages = sampleUsages,
+            sampleHistory = sampleHistory,
         )
     }
 

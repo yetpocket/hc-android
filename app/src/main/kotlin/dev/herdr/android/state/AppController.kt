@@ -63,9 +63,10 @@ import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 
 enum class AppDestination(val title: String) {
-    WORKSPACE("Workspace"),
+    HOME("Home"),
+    WORKSPACE("Terminal"),
     INBOX("Inbox"),
-    DIFF("Diff"),
+    DIFF("Changes"),
     FILES("Files"),
     WEB_PREVIEW("Preview"),
     HOSTS("Hosts"),
@@ -93,6 +94,8 @@ data class HostGatewayState(
     val diffFiles: List<DiffParser.FileDiff> = emptyList(),
     val diffLoading: Boolean = false,
     val diffError: String? = null,
+    val stagedDiffPaths: Set<String> = emptySet(),
+    val discardedDiffPaths: Set<String> = emptySet(),
     val currentPath: String = "/srv/work/hc-android",
     val files: List<RemoteFileEntry> = emptyList(),
     val filesLoading: Boolean = false,
@@ -114,14 +117,21 @@ data class WhisperUiState(
 )
 
 data class HcUiState(
-    val destination: AppDestination = AppDestination.WORKSPACE,
+    val destination: AppDestination = AppDestination.HOME,
+    val homePageIndex: Int = 0, // 0 = Home, 1 = Inbox & Usages
+    val inboxTabIndex: Int = 0, // 0 = Inbox, 1 = Usages
     val viewportMode: ViewportMode = ViewportMode.TERMINAL,
+    val paneViewportModes: Map<String, ViewportMode> = emptyMap(),
     val connectionStatus: ConnectionStatus = ConnectionStatus.Demo,
     val moshTelemetry: MoshNativeClient.Telemetry? = null,
     val workspace: HerdrWorkspace = HerdrWorkspace(),
     val chatSessions: Map<String, AgentChatSession> = emptyMap(),
+    val agentUsages: List<AgentUsageQuota> = emptyList(),
+    val archivedInboxAddresses: Set<String> = emptySet(),
+    val commandHistory: List<String> = emptyList(),
     val terminalRevision: Long = 0L,
     val observeOnly: Boolean = false,
+    val touchMouseEnabled: Boolean = false,
     val rightClickArmed: Boolean = false,
     val isAppLocked: Boolean = false,
     val hosts: List<HostProfile> = emptyList(),
@@ -141,6 +151,9 @@ data class HcUiState(
     val showCopyScreenSheet: Boolean = false,
     val showMultiplexerSheet: Boolean = false,
     val showRuneDrawOverlay: Boolean = false,
+    val showZenRing: Boolean = false,
+    val showHistorySheet: Boolean = false,
+    val showJumpToSheet: Boolean = false,
 )
 
 class AppController(application: Application) : AndroidViewModel(application) {
@@ -248,7 +261,25 @@ class AppController(application: Application) : AndroidViewModel(application) {
         val hosts = if (vault.hosts.any { it.transport == TransportMode.DEMO_LOCAL }) {
             vault.hosts
         } else {
-            listOf(demoProfile) + vault.hosts
+            listOf(
+                demoProfile,
+                HostProfile(
+                    id = "sample-prod-gpu",
+                    name = "prod-gpu",
+                    host = "10.0.0.42",
+                    port = 22,
+                    username = "dev",
+                    transport = TransportMode.HERDR_CORE,
+                ),
+                HostProfile(
+                    id = "sample-mac-studio",
+                    name = "mac-studio",
+                    host = "100.64.0.14",
+                    port = 22,
+                    username = "dev",
+                    transport = TransportMode.MOSH,
+                ),
+            ) + vault.hosts
         }
         _ui.update {
             it.copy(
@@ -270,7 +301,7 @@ class AppController(application: Application) : AndroidViewModel(application) {
         )
     }
 
-    fun loadDemoWorkspace() {
+    fun loadDemoWorkspace(openWorkspaceImmediately: Boolean = false) {
         disconnectTransportOnly()
         activeHostProfile = null
         demoSeed = DemoWorkspaceEngine.createSeed()
@@ -285,15 +316,20 @@ class AppController(application: Application) : AndroidViewModel(application) {
                 moshTelemetry = null,
                 workspace = demoSeed.workspace,
                 chatSessions = demoSeed.chatSessions,
+                agentUsages = demoSeed.sampleUsages,
+                commandHistory = demoSeed.sampleHistory,
+                archivedInboxAddresses = emptySet(),
                 gateway = it.gateway.copy(
                     diffFiles = diffs,
+                    stagedDiffPaths = emptySet(),
+                    discardedDiffPaths = emptySet(),
                     currentPath = rootPath,
                     files = demoSeed.sampleFiles[rootPath].orEmpty(),
                     previewFilePath = null,
                     previewFileContent = null,
                 ),
                 terminalRevision = it.terminalRevision + 1,
-                destination = AppDestination.WORKSPACE,
+                destination = if (openWorkspaceImmediately) AppDestination.WORKSPACE else AppDestination.HOME,
             )
         }
         pushHomeWidgetUpdate()
@@ -327,7 +363,7 @@ class AppController(application: Application) : AndroidViewModel(application) {
 
     fun connectHost(host: HostProfile) {
         if (host.transport == TransportMode.DEMO_LOCAL) {
-            loadDemoWorkspace()
+            loadDemoWorkspace(openWorkspaceImmediately = true)
             toast("Switched to Demo Herdr Workspace")
             return
         }
@@ -713,6 +749,13 @@ class AppController(application: Application) : AndroidViewModel(application) {
     }
 
     fun sendTerminalText(text: String, address: String? = _ui.value.workspace.focusedTerminalAddress()) {
+        val trimmed = text.trim()
+        if (trimmed.isNotEmpty() && (text.endsWith("\r") || text.endsWith("\n")) && !trimmed.startsWith("\u001B")) {
+            _ui.update { cur ->
+                val next = (listOf(trimmed) + cur.commandHistory.filterNot { it == trimmed }).take(40)
+                cur.copy(commandHistory = next)
+            }
+        }
         sendTerminalBytes(text.toByteArray(Charsets.UTF_8), address)
     }
 
@@ -742,25 +785,76 @@ class AppController(application: Application) : AndroidViewModel(application) {
         ensureAttached(addr)
     }
 
+    fun toggleTouchMouse() = _ui.update {
+        val next = !it.touchMouseEnabled
+        it.copy(touchMouseEnabled = next, toastMessage = if (next) "Touch Mouse active" else "Touch Mouse off")
+    }
     fun toggleRightClickArmed() = _ui.update { it.copy(rightClickArmed = !it.rightClickArmed) }
     fun consumeRightClickArmed() { if (_ui.value.rightClickArmed) _ui.update { it.copy(rightClickArmed = false) } }
 
-    // ---- Herdr Workspace & Agent Actions -----------------------------------
+    // ---- Home, Inbox & Workspace Navigation --------------------------------
+
+    fun minimizeToHome() = _ui.update { it.copy(destination = AppDestination.HOME, showZenRing = false) }
+    fun setHomePage(index: Int) = _ui.update { it.copy(homePageIndex = index.coerceIn(0, 1)) }
+    fun setInboxTab(index: Int) = _ui.update { it.copy(inboxTabIndex = index.coerceIn(0, 1)) }
+    fun archiveInboxAgent(address: String) = _ui.update {
+        it.copy(archivedInboxAddresses = it.archivedInboxAddresses + address, toastMessage = "Archived $address")
+    }
+    fun restoreArchivedInbox() = _ui.update {
+        it.copy(archivedInboxAddresses = emptySet(), toastMessage = "Restored archived items")
+    }
+
+    fun replyToAgent(address: String, reply: String) {
+        val clean = reply.trim()
+        if (clean.isEmpty()) return
+        sendChatMessage(address, clean)
+        _ui.update { it.copy(toastMessage = "Sent reply to $address") }
+    }
 
     fun selectSpace(spaceId: String) {
-        _ui.update { it.copy(workspace = it.workspace.selectSpace(spaceId), destination = AppDestination.WORKSPACE) }
+        _ui.update { cur ->
+            val nextWs = cur.workspace.selectSpace(spaceId)
+            val addr = nextWs.focusedTerminalAddress()
+            val rememberedMode = addr?.let { cur.paneViewportModes[it] } ?: ViewportMode.TERMINAL
+            cur.copy(workspace = nextWs, destination = AppDestination.WORKSPACE, viewportMode = rememberedMode)
+        }
         _ui.value.workspace.focusedTerminalAddress()?.let { ensureAttached(it); markTerminalSeen(it) }
     }
 
     fun selectTab(tabId: String) {
-        _ui.update { it.copy(workspace = it.workspace.selectTab(tabId), destination = AppDestination.WORKSPACE) }
+        _ui.update { cur ->
+            val nextWs = cur.workspace.selectTab(tabId)
+            val addr = nextWs.focusedTerminalAddress()
+            val rememberedMode = addr?.let { cur.paneViewportModes[it] } ?: ViewportMode.TERMINAL
+            cur.copy(workspace = nextWs, destination = AppDestination.WORKSPACE, viewportMode = rememberedMode)
+        }
         _ui.value.workspace.focusedTerminalAddress()?.let { ensureAttached(it); markTerminalSeen(it) }
     }
 
     fun focusTerminal(address: String) {
-        _ui.update { it.copy(workspace = it.workspace.focusTerminal(address), destination = AppDestination.WORKSPACE) }
+        _ui.update { cur ->
+            val nextWs = cur.workspace.focusTerminal(address)
+            val rememberedMode = cur.paneViewportModes[address] ?: ViewportMode.TERMINAL
+            cur.copy(workspace = nextWs, destination = AppDestination.WORKSPACE, viewportMode = rememberedMode)
+        }
         ensureAttached(address)
         markTerminalSeen(address)
+    }
+
+    fun cyclePane(delta: Int) {
+        val tab = _ui.value.workspace.activeTab() ?: return
+        val panes = tab.root.allPanes()
+        if (panes.size <= 1) return
+        val idx = panes.indexOfFirst { it.id == tab.focusedPaneId }.coerceAtLeast(0)
+        val nextPane = panes[(idx + delta + panes.size) % panes.size]
+        focusTerminal(nextPane.terminal)
+    }
+
+    fun cycleSpace(delta: Int) {
+        val spaces = _ui.value.workspace.spaces
+        if (spaces.size <= 1) return
+        val idx = spaces.indexOfFirst { it.id == _ui.value.workspace.activeSpaceId }.coerceAtLeast(0)
+        selectSpace(spaces[(idx + delta + spaces.size) % spaces.size].id)
     }
 
     fun closePeek() = _ui.update { it.copy(workspace = it.workspace.copy(peekTerminalAddress = null)) }
@@ -909,9 +1003,13 @@ class AppController(application: Application) : AndroidViewModel(application) {
     // ---- Chat View, Remote JSONL Session Reader & Approvals ----------------
 
     fun setViewportMode(mode: ViewportMode) {
-        _ui.update { it.copy(viewportMode = mode) }
-        if (mode == ViewportMode.CHAT) {
-            _ui.value.workspace.focusedTerminalAddress()?.let { syncRemoteChatJsonl(it) }
+        val addr = _ui.value.workspace.focusedTerminalAddress()
+        _ui.update { cur ->
+            val nextMap = if (addr != null) cur.paneViewportModes + (addr to mode) else cur.paneViewportModes
+            cur.copy(viewportMode = mode, paneViewportModes = nextMap)
+        }
+        if (mode == ViewportMode.CHAT && addr != null) {
+            syncRemoteChatJsonl(addr)
         }
     }
 
@@ -1440,7 +1538,58 @@ class AppController(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch { settingsRepo.update(transform) }
     }
 
+    fun stageDiffFile(path: String) {
+        val cwd = _ui.value.workspace.activeSpace()?.folder ?: "."
+        val machine = _ui.value.workspace.activeSpace()?.machine
+        if (herdrClient != null || sshConnection != null) {
+            viewModelScope.launch {
+                val cmd = "git add -- ${SshConnection.shellEscape(path)}"
+                runCatching {
+                    herdrClient?.machineExec(cmd, cwd = cwd, onMachine = machine)
+                        ?: sshConnection?.execCommand("cd ${SshConnection.shellEscape(cwd)} && $cmd")
+                }
+                refreshDiff()
+            }
+        }
+        _ui.update { cur ->
+            val already = path in cur.gateway.stagedDiffPaths
+            val next = if (already) cur.gateway.stagedDiffPaths - path else cur.gateway.stagedDiffPaths + path
+            cur.copy(
+                gateway = cur.gateway.copy(stagedDiffPaths = next),
+                toastMessage = if (already) "Unstaged $path" else "Staged $path",
+            )
+        }
+    }
+
+    fun discardDiffFile(path: String) {
+        val cwd = _ui.value.workspace.activeSpace()?.folder ?: "."
+        val machine = _ui.value.workspace.activeSpace()?.machine
+        if (herdrClient != null || sshConnection != null) {
+            viewModelScope.launch {
+                val cmd = "git checkout -- ${SshConnection.shellEscape(path)}"
+                runCatching {
+                    herdrClient?.machineExec(cmd, cwd = cwd, onMachine = machine)
+                        ?: sshConnection?.execCommand("cd ${SshConnection.shellEscape(cwd)} && $cmd")
+                }
+                refreshDiff()
+            }
+        }
+        _ui.update { cur ->
+            cur.copy(
+                gateway = cur.gateway.copy(
+                    diffFiles = cur.gateway.diffFiles.filterNot { it.path == path },
+                    discardedDiffPaths = cur.gateway.discardedDiffPaths + path,
+                ),
+                toastMessage = "Discarded changes in $path",
+            )
+        }
+    }
+
     fun navigate(destination: AppDestination) {
+        if (destination == AppDestination.INBOX) {
+            _ui.update { it.copy(destination = AppDestination.HOME, homePageIndex = 1) }
+            return
+        }
         _ui.update { it.copy(destination = destination) }
         if (destination == AppDestination.DIFF) refreshDiff()
         if (destination == AppDestination.FILES && _ui.value.gateway.files.isEmpty()) refreshFiles()
@@ -1452,6 +1601,9 @@ class AppController(application: Application) : AndroidViewModel(application) {
     fun setShowCopyScreenSheet(show: Boolean) = _ui.update { it.copy(showCopyScreenSheet = show) }
     fun setShowMultiplexerSheet(show: Boolean) = _ui.update { it.copy(showMultiplexerSheet = show) }
     fun setShowRuneDrawOverlay(show: Boolean) = _ui.update { it.copy(showRuneDrawOverlay = show) }
+    fun setShowZenRing(show: Boolean) = _ui.update { it.copy(showZenRing = show) }
+    fun setShowHistorySheet(show: Boolean) = _ui.update { it.copy(showHistorySheet = show) }
+    fun setShowJumpToSheet(show: Boolean) = _ui.update { it.copy(showJumpToSheet = show) }
 
     fun toast(msg: String) = _ui.update { it.copy(toastMessage = msg) }
     fun clearToast() = _ui.update { it.copy(toastMessage = null) }
