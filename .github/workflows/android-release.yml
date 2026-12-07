@@ -2,14 +2,12 @@ name: Android Release APK
 
 on:
   push:
-    branches:
-      - master
     tags:
       - 'v*'
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag / version (e.g. v0.1.0; leave empty to use latest tag on master)"
+        description: "Release tag / version (e.g. v0.1.4; leave empty to use latest tag on master)"
         required: false
         default: ""
 
@@ -35,7 +33,7 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Check that commit is on master and tagged
+      - name: Check that tag is on master
         id: resolve
         env:
           EVENT_NAME: ${{ github.event_name }}
@@ -58,20 +56,11 @@ jobs:
             fi
             SHOULD_RELEASE="true"
           elif [[ "$REF_TYPE" == "tag" ]]; then
-            # Tag push: only build release APK when the tagged commit is on master
             if git merge-base --is-ancestor "$GITHUB_SHA" origin/master; then
               TAG="$REF_NAME"
               SHOULD_RELEASE="true"
             else
               echo "Tag $REF_NAME ($GITHUB_SHA) is not an ancestor of origin/master; skipping release."
-            fi
-          elif [[ "$REF_TYPE" == "branch" && "$REF_NAME" == "master" ]]; then
-            # Master push: only build release APK when HEAD carries a tag
-            TAG="$(git tag --points-at HEAD --sort=-creatordate | head -n 1 || true)"
-            if [[ -n "$TAG" ]]; then
-              SHOULD_RELEASE="true"
-            else
-              echo "master HEAD ($GITHUB_SHA) has no tag; skipping release APK build."
             fi
           fi
 
@@ -133,12 +122,12 @@ jobs:
             echo "Using repository release signing keystore."
           else
             keytool -genkeypair -v -keystore "$RUNNER_TEMP/release.keystore" \
-              -storetype PKCS12 -keyalg RSA -keysize 2048 -validity 10000 \
-              -alias hc-release -storepass "herdr-release-ks" -keypass "herdr-release-ks" \
+              -storetype PKCS12 -keyalg RSA -sigalg SHA256withRSA -keysize 2048 -validity 10000 \
+              -alias cert -storepass "herdr-release-ks" -keypass "herdr-release-ks" \
               -dname "CN=Herdr Android, OU=Release, O=Herdr, L=Internet, S=Net, C=US"
             echo "HC_ANDROID_KEYSTORE_PATH=$RUNNER_TEMP/release.keystore" >> "$GITHUB_ENV"
             echo "HC_ANDROID_KEYSTORE_PASSWORD=herdr-release-ks" >> "$GITHUB_ENV"
-            echo "HC_ANDROID_KEY_ALIAS=hc-release" >> "$GITHUB_ENV"
+            echo "HC_ANDROID_KEY_ALIAS=cert" >> "$GITHUB_ENV"
             echo "HC_ANDROID_KEY_PASSWORD=herdr-release-ks" >> "$GITHUB_ENV"
             echo "Generated PKCS12 release signing keystore (configure ANDROID_KEYSTORE_BASE64 secret for persistent signing identity)."
           fi
@@ -147,19 +136,23 @@ jobs:
         run: |
           ./gradlew :core:herdr:test :core:terminal:test :core:transport:testDebugUnitTest :app:testDebugUnitTest
 
-      - name: Assemble signed Release APK
+      - name: Assemble unsigned Release APK
         run: |
           set -euo pipefail
           ./gradlew :app:assembleRelease \
+            -PhcSkipGradleSign=true \
             -PhcVersionName="${{ needs.check-release-trigger.outputs.version_name }}" \
             -PhcVersionCode="${{ needs.check-release-trigger.outputs.version_code }}"
 
-      - name: Align (16KB), sign (v1+v2+v3), verify & generate SHA-256
+      - name: Align (16KB), sign once (v1+v2+v3 CERT), verify & generate SHA-256
         env:
           RELEASE_TAG: ${{ needs.check-release-trigger.outputs.release_tag }}
         run: |
           set -euo pipefail
-          SRC_APK="app/build/outputs/apk/release/app-release.apk"
+          SRC_APK="app/build/outputs/apk/release/app-release-unsigned.apk"
+          if [[ ! -f "$SRC_APK" ]]; then
+            SRC_APK="app/build/outputs/apk/release/app-release.apk"
+          fi
           test -f "$SRC_APK"
           mkdir -p dist
           ALIGNED_APK="$RUNNER_TEMP/aligned.apk"
@@ -169,14 +162,16 @@ jobs:
             --v1-signing-enabled true \
             --v2-signing-enabled true \
             --v3-signing-enabled true \
+            --v1-signer-name CERT \
+            --min-sdk-version 21 \
             --ks "$HC_ANDROID_KEYSTORE_PATH" \
             --ks-key-alias "$HC_ANDROID_KEY_ALIAS" \
             --ks-pass "env:HC_ANDROID_KEYSTORE_PASSWORD" \
             --key-pass "env:HC_ANDROID_KEY_PASSWORD" \
             --out "$OUT_APK" "$ALIGNED_APK"
           "$ANDROID_HOME/build-tools/37.0.0/zipalign" -c -P 16 4 "$OUT_APK"
-          "$ANDROID_HOME/build-tools/37.0.0/apksigner" verify --verbose --print-certs "$OUT_APK"
-          "$ANDROID_HOME/build-tools/37.0.0/aapt2" dump badging "$OUT_APK" | grep "launchable-activity:"
+          "$ANDROID_HOME/build-tools/37.0.0/apksigner" verify --min-sdk-version 21 --verbose --print-certs "$OUT_APK"
+          "$ANDROID_HOME/build-tools/37.0.0/aapt2" dump badging "$OUT_APK" | grep -E "package:|launchable-activity:|application-icon-160:"
           (cd dist && sha256sum "$(basename "$OUT_APK")" > "$(basename "$OUT_APK").sha256")
           ls -lh dist/
 

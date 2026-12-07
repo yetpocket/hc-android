@@ -14,7 +14,7 @@ android {
         minSdk = libs.versions.minSdk.get().toInt()
         targetSdk = libs.versions.targetSdk.get().toInt()
         versionCode = providers.gradleProperty("hcVersionCode").orNull?.toIntOrNull() ?: 1
-        versionName = providers.gradleProperty("hcVersionName").orNull?.takeIf { it.isNotBlank() } ?: "0.1.3"
+        versionName = providers.gradleProperty("hcVersionName").orNull?.takeIf { it.isNotBlank() } ?: "0.1.4"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         ndk {
             abiFilters += listOf("arm64-v8a")
@@ -51,8 +51,21 @@ android {
     buildTypes {
         release {
             isMinifyEnabled = false
-            signingConfig = signingConfigs.findByName("release") ?: signingConfigs.getByName("debug")
+            val skipGradleSign = providers.gradleProperty("hcSkipGradleSign").orNull.equals("true", ignoreCase = true)
+            signingConfig = if (skipGradleSign) {
+                null
+            } else {
+                signingConfigs.findByName("release") ?: signingConfigs.getByName("debug")
+            }
+            vcsInfo {
+                include = false
+            }
         }
+    }
+
+    dependenciesInfo {
+        includeInApk = false
+        includeInBundle = false
     }
 
     buildFeatures {
@@ -85,6 +98,12 @@ android {
                 "META-INF/DEPENDENCIES",
                 "META-INF/LICENSE*",
                 "META-INF/NOTICE*",
+                "META-INF/AL2.0",
+                "META-INF/LGPL2.1",
+                "META-INF/*.version",
+                "META-INF/androidx/**",
+                "META-INF/com/android/build/gradle/**",
+                "DebugProbesKt.bin",
             )
         }
     }
