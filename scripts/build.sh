@@ -18,8 +18,12 @@ case "$CMD" in
     ./gradlew :app:assembleDebug --offline
     echo "APK: $ROOT/app/build/outputs/apk/debug/app-debug.apk"
     ;;
+  release)
+    ./gradlew :app:assembleRelease --offline
+    echo "APK: $ROOT/app/build/outputs/apk/release/app-release.apk"
+    ;;
   check)
-    ./gradlew :core:herdr:test :core:terminal:test :core:transport:testDebugUnitTest :app:testDebugUnitTest :app:assembleDebug --offline
+    ./gradlew :core:herdr:test :core:terminal:test :core:transport:testDebugUnitTest :app:testDebugUnitTest :app:assembleDebug :app:assembleRelease --offline
     ;;
   *)
     ./gradlew "$@" --offline

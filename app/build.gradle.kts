@@ -13,13 +13,33 @@ android {
         applicationId = "dev.herdr.android"
         minSdk = libs.versions.minSdk.get().toInt()
         targetSdk = libs.versions.targetSdk.get().toInt()
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = providers.gradleProperty("hcVersionCode").orNull?.toIntOrNull() ?: 1
+        versionName = providers.gradleProperty("hcVersionName").orNull?.takeIf { it.isNotBlank() } ?: "0.1.0"
+    }
+
+    signingConfigs {
+        val ksPath = providers.gradleProperty("hcKeystorePath").orNull
+            ?: System.getenv("HC_ANDROID_KEYSTORE_PATH")
+        if (!ksPath.isNullOrBlank() && file(ksPath).exists()) {
+            create("release") {
+                storeFile = file(ksPath)
+                storePassword = providers.gradleProperty("hcKeystorePassword").orNull
+                    ?: System.getenv("HC_ANDROID_KEYSTORE_PASSWORD")
+                    ?: ""
+                keyAlias = providers.gradleProperty("hcKeyAlias").orNull
+                    ?: System.getenv("HC_ANDROID_KEY_ALIAS")
+                    ?: ""
+                keyPassword = providers.gradleProperty("hcKeyPassword").orNull
+                    ?: System.getenv("HC_ANDROID_KEY_PASSWORD")
+                    ?: ""
+            }
+        }
     }
 
     buildTypes {
         release {
             isMinifyEnabled = false
+            signingConfig = signingConfigs.findByName("release") ?: signingConfigs.getByName("debug")
         }
     }
 
