@@ -18,7 +18,7 @@ object AppIconManager {
     )
 
     val icons: List<IconOption> = listOf(
-        IconOption("classic", "Classic", "dev.herdr.android.LauncherClassic", 0xFF111318, 0xFF7AA2F7),
+        IconOption("classic", "Classic", "dev.herdr.android.MainActivity", 0xFF111318, 0xFF7AA2F7),
         IconOption("emerald", "Emerald", "dev.herdr.android.LauncherEmerald", 0xFF0E1F18, 0xFF50FA7B),
         IconOption("amber", "Amber", "dev.herdr.android.LauncherAmber", 0xFF22170C, 0xFFFE8019),
         IconOption("paper", "Paper", "dev.herdr.android.LauncherPaper", 0xFFF7F4EC, 0xFF2B2823),

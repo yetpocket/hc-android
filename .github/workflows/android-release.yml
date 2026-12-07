@@ -116,17 +116,31 @@ jobs:
       - name: Set up Gradle cache
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Decode release keystore (if configured in secrets)
+      - name: Prepare release signing keystore
         env:
           KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KS_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           set -euo pipefail
           if [[ -n "$KEYSTORE_B64" ]]; then
             printf '%s' "$KEYSTORE_B64" | base64 --decode > "$RUNNER_TEMP/release.keystore"
             echo "HC_ANDROID_KEYSTORE_PATH=$RUNNER_TEMP/release.keystore" >> "$GITHUB_ENV"
+            echo "HC_ANDROID_KEYSTORE_PASSWORD=$KS_PASS" >> "$GITHUB_ENV"
+            echo "HC_ANDROID_KEY_ALIAS=$KEY_ALIAS" >> "$GITHUB_ENV"
+            echo "HC_ANDROID_KEY_PASSWORD=$KEY_PASS" >> "$GITHUB_ENV"
             echo "Using repository release signing keystore."
           else
-            echo "ANDROID_KEYSTORE_BASE64 secret not set; falling back to debug signing config so APK remains installable."
+            keytool -genkeypair -v -keystore "$RUNNER_TEMP/release.keystore" \
+              -storetype PKCS12 -keyalg RSA -keysize 2048 -validity 10000 \
+              -alias hc-release -storepass "herdr-release-ks" -keypass "herdr-release-ks" \
+              -dname "CN=Herdr Android, OU=Release, O=Herdr, L=Internet, S=Net, C=US"
+            echo "HC_ANDROID_KEYSTORE_PATH=$RUNNER_TEMP/release.keystore" >> "$GITHUB_ENV"
+            echo "HC_ANDROID_KEYSTORE_PASSWORD=herdr-release-ks" >> "$GITHUB_ENV"
+            echo "HC_ANDROID_KEY_ALIAS=hc-release" >> "$GITHUB_ENV"
+            echo "HC_ANDROID_KEY_PASSWORD=herdr-release-ks" >> "$GITHUB_ENV"
+            echo "Generated PKCS12 release signing keystore (configure ANDROID_KEYSTORE_BASE64 secret for persistent signing identity)."
           fi
 
       - name: Run unit tests
@@ -134,17 +148,13 @@ jobs:
           ./gradlew :core:herdr:test :core:terminal:test :core:transport:testDebugUnitTest :app:testDebugUnitTest
 
       - name: Assemble signed Release APK
-        env:
-          HC_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
-          HC_ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
-          HC_ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           set -euo pipefail
           ./gradlew :app:assembleRelease \
             -PhcVersionName="${{ needs.check-release-trigger.outputs.version_name }}" \
             -PhcVersionCode="${{ needs.check-release-trigger.outputs.version_code }}"
 
-      - name: Verify APK signature and generate SHA-256
+      - name: Align (16KB), sign (v1+v2+v3), verify & generate SHA-256
         env:
           RELEASE_TAG: ${{ needs.check-release-trigger.outputs.release_tag }}
         run: |
@@ -152,9 +162,21 @@ jobs:
           SRC_APK="app/build/outputs/apk/release/app-release.apk"
           test -f "$SRC_APK"
           mkdir -p dist
+          ALIGNED_APK="$RUNNER_TEMP/aligned.apk"
           OUT_APK="dist/hc-android-${RELEASE_TAG}-release.apk"
-          cp "$SRC_APK" "$OUT_APK"
-          "$ANDROID_HOME/build-tools/37.0.0/apksigner" verify --verbose "$OUT_APK"
+          "$ANDROID_HOME/build-tools/37.0.0/zipalign" -P 16 -f 4 "$SRC_APK" "$ALIGNED_APK"
+          "$ANDROID_HOME/build-tools/37.0.0/apksigner" sign \
+            --v1-signing-enabled true \
+            --v2-signing-enabled true \
+            --v3-signing-enabled true \
+            --ks "$HC_ANDROID_KEYSTORE_PATH" \
+            --ks-key-alias "$HC_ANDROID_KEY_ALIAS" \
+            --ks-pass "env:HC_ANDROID_KEYSTORE_PASSWORD" \
+            --key-pass "env:HC_ANDROID_KEY_PASSWORD" \
+            --out "$OUT_APK" "$ALIGNED_APK"
+          "$ANDROID_HOME/build-tools/37.0.0/zipalign" -c -P 16 4 "$OUT_APK"
+          "$ANDROID_HOME/build-tools/37.0.0/apksigner" verify --verbose --print-certs "$OUT_APK"
+          "$ANDROID_HOME/build-tools/37.0.0/aapt2" dump badging "$OUT_APK" | grep "launchable-activity:"
           (cd dist && sha256sum "$(basename "$OUT_APK")" > "$(basename "$OUT_APK").sha256")
           ls -lh dist/
 

@@ -14,10 +14,18 @@ android {
         minSdk = libs.versions.minSdk.get().toInt()
         targetSdk = libs.versions.targetSdk.get().toInt()
         versionCode = providers.gradleProperty("hcVersionCode").orNull?.toIntOrNull() ?: 1
-        versionName = providers.gradleProperty("hcVersionName").orNull?.takeIf { it.isNotBlank() } ?: "0.1.0"
+        versionName = providers.gradleProperty("hcVersionName").orNull?.takeIf { it.isNotBlank() } ?: "0.1.1"
+        ndk {
+            abiFilters += listOf("arm64-v8a")
+        }
     }
 
     signingConfigs {
+        getByName("debug") {
+            enableV1Signing = true
+            enableV2Signing = true
+            enableV3Signing = true
+        }
         val ksPath = providers.gradleProperty("hcKeystorePath").orNull
             ?: System.getenv("HC_ANDROID_KEYSTORE_PATH")
         if (!ksPath.isNullOrBlank() && file(ksPath).exists()) {
@@ -32,6 +40,9 @@ android {
                 keyPassword = providers.gradleProperty("hcKeyPassword").orNull
                     ?: System.getenv("HC_ANDROID_KEY_PASSWORD")
                     ?: ""
+                enableV1Signing = true
+                enableV2Signing = true
+                enableV3Signing = true
             }
         }
     }
