@@ -82,6 +82,9 @@ android {
                     it.systemProperty("robolectric.offline", "true")
                     it.systemProperty("robolectric.dependency.dir", m2Dir.absolutePath)
                 }
+                System.getProperty("hc.verify.apk")?.let { apkPath ->
+                    it.systemProperty("hc.verify.apk", apkPath)
+                }
             }
         }
     }
@@ -133,6 +136,7 @@ dependencies {
     implementation(libs.zxing)
 
     testImplementation(libs.junit)
+    testImplementation(libs.tink.android)
     testImplementation(libs.robolectric)
     testImplementation(platform(libs.compose.bom))
     testImplementation(libs.compose.ui.test.junit4)

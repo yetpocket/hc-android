@@ -169,9 +169,11 @@ jobs:
             --ks-pass "env:HC_ANDROID_KEYSTORE_PASSWORD" \
             --key-pass "env:HC_ANDROID_KEY_PASSWORD" \
             --out "$OUT_APK" "$ALIGNED_APK"
+          "$ANDROID_HOME/build-tools/37.0.0/zipalign" -c -p 4 "$OUT_APK"
           "$ANDROID_HOME/build-tools/37.0.0/zipalign" -c -P 16 4 "$OUT_APK"
           "$ANDROID_HOME/build-tools/37.0.0/apksigner" verify --min-sdk-version 21 --verbose --print-certs "$OUT_APK"
           "$ANDROID_HOME/build-tools/37.0.0/aapt2" dump badging "$OUT_APK" | grep -E "package:|launchable-activity:|application-icon-160:"
+          ./gradlew :app:testDebugUnitTest --tests dev.herdr.android.ApkPackageVerifyTest "-Dhc.verify.apk=$(realpath "$OUT_APK")" --rerun-tasks
           (cd dist && sha256sum "$(basename "$OUT_APK")" > "$(basename "$OUT_APK").sha256")
           ls -lh dist/
 

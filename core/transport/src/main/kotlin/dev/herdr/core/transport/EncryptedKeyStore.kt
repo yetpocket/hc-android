@@ -20,7 +20,10 @@ import java.util.UUID
  * Hardware-backed Tink AEAD encrypted store for SSH keys, host profiles, and TOFU host-key pins.
  * Also provides local Ed25519 / RSA keypair generation with OpenSSH public key & SHA-256 fingerprint.
  */
-class EncryptedKeyStore(private val context: Context) {
+class EncryptedKeyStore(
+    private val context: Context,
+    private val aeadOverride: Aead? = null,
+) {
 
     @Serializable
     data class VaultState(
@@ -33,14 +36,16 @@ class EncryptedKeyStore(private val context: Context) {
     private val vaultFile: File get() = File(context.filesDir, "hc_vault.enc")
 
     private val aead: Aead by lazy {
-        AeadConfig.register()
-        val keysetHandle = AndroidKeysetManager.Builder()
-            .withSharedPref(context, "hc_android_keyset", "hc_android_keyset_prefs")
-            .withKeyTemplate(KeyTemplates.get("AES256_GCM"))
-            .withMasterKeyUri("android-keystore://hc_android_master_key")
-            .build()
-            .keysetHandle
-        keysetHandle.getPrimitive(Aead::class.java)
+        aeadOverride ?: run {
+            AeadConfig.register()
+            val keysetHandle = AndroidKeysetManager.Builder()
+                .withSharedPref(context, "hc_android_keyset", "hc_android_keyset_prefs")
+                .withKeyTemplate(KeyTemplates.get("AES256_GCM"))
+                .withMasterKeyUri("android-keystore://hc_android_master_key")
+                .build()
+                .keysetHandle
+            keysetHandle.getPrimitive(Aead::class.java)
+        }
     }
 
     @Synchronized

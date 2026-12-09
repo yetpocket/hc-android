@@ -258,10 +258,14 @@ private class LiveSessionRuntime(
     }
 }
 
-class AppController(application: Application) : AndroidViewModel(application) {
+class AppController internal constructor(
+    application: Application,
+    private val keyStore: EncryptedKeyStore,
+) : AndroidViewModel(application) {
+
+    constructor(application: Application) : this(application, EncryptedKeyStore(application))
 
     private val settingsRepo = AppSettingsRepository(application)
-    private val keyStore = EncryptedKeyStore(application)
     private val bonjour = BonjourSshDiscovery(application)
     val whisperEngine = WhisperVoiceEngine(application)
 
@@ -406,6 +410,26 @@ class AppController(application: Application) : AndroidViewModel(application) {
     private fun createEmulator(sessionKey: String?, address: String): VtEmulator {
         return VtEmulator(cols = 80, rows = 28).apply {
             callbacks = VtEmulator.Callbacks(
+                onTitleChanged = { title ->
+                    val rt = sessionKey?.let { sessions[it] } ?: activeRuntime() ?: return@Callbacks
+                    val existing = rt.workspace.terminals[address] ?: return@Callbacks
+                    if (existing.title != title) {
+                        rt.workspace = rt.workspace.copy(
+                            terminals = rt.workspace.terminals + (address to existing.copy(title = title))
+                        )
+                        syncUiFromSessions()
+                    }
+                },
+                onCwdChanged = { cwd ->
+                    val rt = sessionKey?.let { sessions[it] } ?: activeRuntime() ?: return@Callbacks
+                    val existing = rt.workspace.terminals[address] ?: return@Callbacks
+                    if (existing.cwd != cwd) {
+                        rt.workspace = rt.workspace.copy(
+                            terminals = rt.workspace.terminals + (address to existing.copy(cwd = cwd))
+                        )
+                        syncUiFromSessions()
+                    }
+                },
                 onHerdrStatus = { state, app ->
                     val rt = sessionKey?.let { sessions[it] } ?: activeRuntime() ?: return@Callbacks
                     val existing = rt.workspace.terminals[address]
@@ -420,8 +444,35 @@ class AppController(application: Application) : AndroidViewModel(application) {
                     rt.lastActivityMs = System.currentTimeMillis()
                     syncUiFromSessions()
                     pushHomeWidgetUpdate()
-                }
+                },
+                onReply = { replyBytes ->
+                    val rt = sessionKey?.let { sessions[it] } ?: activeRuntime() ?: return@Callbacks
+                    sendReplyDirect(rt, address, replyBytes)
+                },
             )
+        }
+    }
+
+    private fun sendReplyDirect(
+        rt: LiveSessionRuntime,
+        address: String,
+        bytes: ByteArray,
+    ) {
+        if (bytes.isEmpty()) return
+        rt.moshClient?.let { it.sendKeystrokes(bytes); return }
+        val client = rt.herdrClient
+        if (client != null) {
+            val ch = rt.attachedChannels[address]
+            if (ch != null && !_ui.value.observeOnly) {
+                runCatching { rt.herdrProtocol?.sendAutomaticInput(ch, bytes, supportedOnStream = true) }
+            }
+            return
+        }
+        rt.directShellHandle?.let { shell ->
+            runCatching {
+                shell.output.write(bytes)
+                shell.output.flush()
+            }
         }
     }
 
